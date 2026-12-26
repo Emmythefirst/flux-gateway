@@ -59,3 +59,97 @@ test('recent calls (inside the grace window) and validator hidden tests are not 
   assert.equal(r.minerCount, 0)
   assert.deepEqual(r.missing, [])
 })
+
+// ---- retries and persistence (one gap must not drop all weights) ----
+import { retryMissing, WithholdingTracker } from '../src/core/minerlog.ts'
+
+const MINER = 'miner-hk'
+const ref = (id: string, sha = 'sha-' + id) => ({ request_id: id, miner_hotkey: MINER, request_sha256: sha })
+const shas = (...ids: string[]) => new Map(ids.map(id => [id, 'sha-' + id]))
+
+test('retry: a lagging receipt found on the 2nd attempt is not a gap; backoff doubles', async () => {
+  const waits: number[] = []
+  let calls = 0
+  const r = await retryMissing(['req_1'], MINER, async () => (++calls >= 2 ? [ref('req_1')] : []), () => true, shas('req_1'), { retries: 3, backoffMs: 1000 }, async ms => { waits.push(ms) })
+  assert.deepEqual(r.stillMissing, [])
+  assert.equal(r.found.length, 1)
+  assert.equal(r.attempts, 2)
+  assert.deepEqual(waits, [1000, 2000])
+})
+
+test('retry: network errors are retried; a receipt that never comes stays missing after all attempts', async () => {
+  const waits: number[] = []
+  let calls = 0
+  const r = await retryMissing(['req_1', 'req_2'], MINER, async id => { calls++; if (calls === 1) throw new Error('ECONNRESET'); return id === 'req_1' ? [ref('req_1')] : [] }, () => true, shas('req_1', 'req_2'), { retries: 3, backoffMs: 10 }, async ms => { waits.push(ms) })
+  assert.deepEqual(r.stillMissing, ['req_2'])
+  assert.equal(r.attempts, 3)
+  assert.deepEqual(waits, [10, 20, 40])
+})
+
+test('retry: an unverifiable receipt, or one for a different request body, does not count', async () => {
+  const noSleep = async () => {}
+  const forged = await retryMissing(['req_1'], MINER, async () => [ref('req_1')], () => false, shas('req_1'), { retries: 2, backoffMs: 0 }, noSleep)
+  assert.deepEqual(forged.stillMissing, ['req_1'])
+  const otherBody = await retryMissing(['req_1'], MINER, async () => [ref('req_1', 'sha-other')], () => true, shas('req_1'), { retries: 2, backoffMs: 0 }, noSleep)
+  assert.deepEqual(otherBody.stillMissing, ['req_1'])
+})
+
+const policy = { retries: 3, backoffMs: 0, persistChecks: 2, repeatEpochs: 3, epochWindow: 10 }
+
+test('tracker: a single gap (after retries) is watched, not distrusted', () => {
+  const t = new WithholdingTracker(policy)
+  t.observe(5, MINER, ['req_1'])
+  const v = t.verdict(5)
+  assert.equal(v.distrust, false)
+  assert.deepEqual(v.gapEpochs, [5])
+  assert.match(v.reason, /watching, not distrusted/)
+})
+
+test('tracker: the same receipt still missing on a second check is a persistent gap', () => {
+  const t = new WithholdingTracker(policy)
+  t.observe(5, MINER, ['req_1'])
+  t.observe(5, MINER, ['req_1'])
+  const v = t.verdict(5)
+  assert.equal(v.distrust, true)
+  assert.deepEqual(v.persistent, ['req_1'])
+})
+
+test('tracker: a receipt that turns up later clears its strike', () => {
+  const t = new WithholdingTracker(policy)
+  t.observe(5, MINER, ['req_1'])
+  t.observe(5, MINER, [])
+  t.observe(6, MINER, [])
+  assert.equal(t.verdict(6).distrust, false)
+  assert.deepEqual(t.verdict(6).persistent, [])
+})
+
+test('tracker: gaps that each resolve but repeat in 3 different epochs distrust the gateway', () => {
+  const t = new WithholdingTracker(policy)
+  for (const [epoch, id] of [[1, 'a'], [4, 'b'], [7, 'c']] as const) { t.observe(epoch, MINER, [id]); t.observe(epoch, MINER, []) }
+  const v = t.verdict(7)
+  assert.equal(v.distrust, true)
+  assert.deepEqual(v.gapEpochs, [1, 4, 7])
+  assert.match(v.reason, /3 of the last 10 epochs/)
+})
+
+test('tracker: several gaps in ONE epoch are not "repeated across epochs"', () => {
+  const t = new WithholdingTracker(policy)
+  for (const id of ['a', 'b', 'c']) { t.observe(3, MINER, [id]); t.observe(3, MINER, []) }
+  assert.equal(t.verdict(3).distrust, false)
+})
+
+test('tracker: gap epochs older than the window are forgotten', () => {
+  const t = new WithholdingTracker(policy)
+  for (const e of [1, 2, 3]) { t.observe(e, MINER, ['x' + e]); t.observe(e, MINER, []) }
+  assert.equal(t.verdict(3).distrust, true)
+  assert.equal(t.verdict(12).distrust, false)
+  assert.deepEqual(t.verdict(12).gapEpochs, [3])
+})
+
+test('tracker: one miner\'s clean check does not clear another miner\'s strike', () => {
+  const t = new WithholdingTracker(policy)
+  t.observe(5, 'miner-a', ['req_1'])
+  t.observe(5, 'miner-b', [])
+  t.observe(5, 'miner-a', ['req_1'])
+  assert.deepEqual(t.verdict(5).persistent, ['req_1'])
+})

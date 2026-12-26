@@ -56,3 +56,86 @@ export function findGaps(entries: MinerLogEntry[], receipts: Iterable<Pick<Recei
   }
   return report
 }
+
+// ---- don't distrust on a single gap: retry, then require persistence or repetition ----
+
+export interface WithholdingPolicy {
+  /** Re-fetch attempts for each missing receipt before it counts as a strike. */
+  retries: number
+  /** Wait before the first re-fetch; doubles each attempt (1 s, 2 s, 4 s by default). */
+  backoffMs: number
+  /** A request missing (after retries) on this many separate checks is a persistent gap. */
+  persistChecks: number
+  /** Gaps (after retries) in this many different epochs is a repeated gap... */
+  repeatEpochs: number
+  /** ...counted over the last `epochWindow` epochs. */
+  epochWindow: number
+}
+export const DEFAULT_WITHHOLDING_POLICY: WithholdingPolicy = { retries: 3, backoffMs: 1000, persistChecks: 2, repeatEpochs: 3, epochWindow: 10 }
+
+type ReceiptRef = Pick<Receipt, 'request_id' | 'miner_hotkey' | 'request_sha256'>
+
+/**
+ * Re-fetch the receipts of requests that look withheld. A receipt can lag (gateway busy, network
+ * blip, validator read before the write), so each missing request gets `retries` attempts with
+ * backoff. `accept` must verify a fetched receipt (signature, chain) before it counts.
+ */
+export async function retryMissing(
+  missing: string[],
+  minerHotkey: string,
+  fetchById: (requestId: string) => Promise<ReceiptRef[]>,
+  accept: (r: ReceiptRef) => boolean,
+  expectedSha: Map<string, string>,
+  policy: Pick<WithholdingPolicy, 'retries' | 'backoffMs'> = DEFAULT_WITHHOLDING_POLICY,
+  sleep: (ms: number) => Promise<void> = ms => new Promise(r => setTimeout(r, ms)),
+): Promise<{ found: ReceiptRef[]; stillMissing: string[]; attempts: number }> {
+  let pending = [...missing]
+  const found: ReceiptRef[] = []
+  let attempts = 0
+  for (let i = 0; i < policy.retries && pending.length; i++) {
+    await sleep(policy.backoffMs * 2 ** i)
+    attempts++
+    const next: string[] = []
+    for (const id of pending) {
+      const got = await fetchById(id).catch(() => [] as ReceiptRef[])
+      const match = got.find(r => r.request_id === id && r.miner_hotkey === minerHotkey && r.request_sha256 === expectedSha.get(id) && accept(r))
+      if (match) found.push(match); else next.push(id)
+    }
+    pending = next
+  }
+  return { found, stillMissing: pending, attempts }
+}
+
+export interface WithholdingVerdict {
+  distrust: boolean
+  /** Requests missing on `persistChecks` or more separate checks, each after retries. */
+  persistent: string[]
+  /** Epochs (within the window) in which some gap survived the retries. */
+  gapEpochs: number[]
+  reason: string
+}
+
+/** Remembers gaps across checks and epochs, so one transient gap never drops all weights. */
+export class WithholdingTracker {
+  private strikes = new Map<string, number>() // `${miner}:${request}` -> checks it was still missing
+  private epochs = new Set<number>()
+  constructor(private policy: WithholdingPolicy = DEFAULT_WITHHOLDING_POLICY) {}
+
+  /** Record one check of one miner: the requests still missing after retries. */
+  observe(epoch: number, minerHotkey: string, stillMissing: string[]): void {
+    const now = new Set(stillMissing.map(id => `${minerHotkey}:${id}`))
+    for (const key of [...this.strikes.keys()]) if (key.startsWith(`${minerHotkey}:`) && !now.has(key)) this.strikes.delete(key) // receipt turned up
+    for (const key of now) this.strikes.set(key, (this.strikes.get(key) ?? 0) + 1)
+    if (now.size) this.epochs.add(epoch)
+  }
+
+  verdict(currentEpoch: number): WithholdingVerdict {
+    const persistent = [...this.strikes].filter(([, n]) => n >= this.policy.persistChecks).map(([k]) => k.slice(k.indexOf(':') + 1))
+    const gapEpochs = [...this.epochs].filter(e => e > currentEpoch - this.policy.epochWindow).sort((a, b) => a - b)
+    const repeated = gapEpochs.length >= this.policy.repeatEpochs
+    const reason = persistent.length ? `${persistent.length} receipt(s) still missing after retries on ${this.policy.persistChecks} checks`
+      : repeated ? `gaps survived retries in ${gapEpochs.length} of the last ${this.policy.epochWindow} epochs`
+      : gapEpochs.length ? `gap seen in ${gapEpochs.length} epoch(s); watching, not distrusted` : 'no gaps'
+    return { distrust: persistent.length > 0 || repeated, persistent, gapEpochs, reason }
+  }
+}

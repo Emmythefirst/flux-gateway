@@ -8,8 +8,9 @@ Live values read from testnet on 26 Dec 2026 (runtime spec 602, the same as the 
 | Item | Value |
 |---|---|
 | WebSocket endpoint | `wss://test.finney.opentensor.ai:443` (btcli network name `test`) |
-| Subnet registration (lock) cost | 1 TAO (it changes; check right before registering) |
-| Neuron registration (burn) | 0.0005 TAO each |
+| Subnet registration (lock) cost | 1 TAO (`btcli subnet create-cost --network test`) |
+| New subnets | one every 720 blocks (about 2.4 h), **network-wide**, and slots are being taken |
+| Neuron registration (burn) | 0.0005 TAO on an old subnet; about 1 TAO and rising on a **new** one |
 | Start-call delay | 0 blocks |
 | Commit-reveal on a subnet | on, reveal period 1 epoch |
 | Tempo | 99 blocks, about 20 minutes at 12 s per block |
@@ -37,24 +38,69 @@ There is no testnet faucet. Test TAO is handed out by people in the Bittensor co
    official guide links to (https://discord.com/channels/799672011265015819/1107738550373454028/threads/1331693251589312553,
    from https://guides.learnbittensor.org/evm-tutorials/evm-testnet-with-metamask-wallet). If that
    thread is closed, follow the pinned testnet-TAO post in the server's FAQ channel.
-4. What to post: one short message with your coldkey address, the amount (**20 test TAO**), and what
-   it's for, e.g. "Building Flux (subnet gateway) for the 2026 Bittensor Global Hackathon, Track 2.
-   Need 20 testnet TAO to register a test subnet with 2 miners and 1 validator: <address>".
+4. What to post: one short message with your coldkey address, the amount (**25 test TAO**, see
+   below), and what it's for, e.g. "Building Flux (subnet gateway) for the 2026 Bittensor Global
+   Hackathon, Track 2. Need 25 testnet TAO to register a test subnet with 2 miners and 1 validator:
+   <address>".
    The hackathon organisers on HackQuest are a second place to ask.
 5. **Safety:** anyone who DMs you offering TAO or "support" is an impostor. Share only the address.
    No one legitimate needs your mnemonic or a payment.
 6. Check that it arrived: `.venv/bin/btcli wallet balance -w flux-testnet-owner -n test`
 
-### Why 20 TAO
+### How much to ask for: 25 test TAO
 
-| Use | TAO |
-|---|---|
-| Subnet lock (refunded if the subnet is dissolved) | 1, can rise if others just registered |
-| 3 neuron registrations | 0.0015 |
-| Validator stake (enough for a permit on a tiny subnet) | 2 |
-| Customer deposit for the demo | 1 |
-| Transaction fees | under 0.1 |
-| Buffer for a higher lock cost or a second attempt | about 15 |
+Measured on 26 Dec 2026 with `btcli subnet create-cost --network test` (1 TAO) and
+`btcli subnet burn-cost <netuid> --network test`, plus the newest testnet subnets:
+
+| Cost for one run | TAO | Kept or spent |
+|---|---|---|
+| Subnet lock (`create-cost`) | 1.00 | spent (it seeds the subnet's pool) |
+| Owner hotkey registration | 0 | it is UID 0 automatically |
+| Register validator + 2 miners **right after creation** | about 3.84 (1.00 + 1.26 + 1.58) | spent (burned) |
+| Validator stake for a permit | 2.00 | kept: can be unstaked later |
+| Customer deposit for the TAO demo | 1.00 | kept: it goes to our own billing key |
+| Gamma demo mint | 1.00 | spent (alpha burned for gamma) |
+| Transaction fees (about 40 extrinsics) | about 0.10 | spent |
+| **Total for one run** | **about 9** | about 6 spent, about 3 recoverable |
+
+Why registration is the big item: `burn-cost` on an old subnet is the 0.0005 TAO floor, but a
+**new** subnet starts at about 1 TAO per registration and rises about 26% with each one. It then
+halves roughly every 1.3 hours (testnet subnet 795: 1.07 TAO at 0.7 h; 794: 0.21 at 3.1 h;
+790: 0.0008 at 12.7 h). Waiting about 12 hours after creating the subnet makes the three
+registrations almost free. Registering at once costs about 3.84 TAO.
+
+25 TAO covers one run (about 9), a full second attempt (about 9), and a buffer for a higher
+lock cost or burn price. With the 12-hour wait, about 5 TAO would cover one run.
+
+### The real blocker: one new subnet every 720 blocks, network-wide
+
+`RegisterNetwork` is rate-limited by a single global `NetworkLastRegistered`
+(pallets/subtensor/src/utils/rate_limiting.rs), so all of testnet gets one new subnet every 720
+blocks (about 2.4 hours). Testnet subnets 788–795 were created at block intervals of 720, 720,
+727, 721, 721, 721 and 720, so every slot is being claimed as soon as it opens. To create a subnet
+we have to submit at the block the limit ends, and may still lose the race. That costs only a
+fee, but it means waiting another 2.4 hours. An existing subnet from the organisers would avoid
+this entirely (see the message below).
+
+### Message to the HackQuest organisers
+
+> Hi! I'm building **Flux** for the 2026 Bittensor Global Hackathon, Track 2 (Developer Tools &
+> Infrastructure). It is a gateway that checks every miner answer, keeps signed receipts, and
+> lets a validator set weights from them. It already runs end to end on a local chain. I'd like
+> to run it once on **testnet** with commit-reveal on.
+>
+> Do you provide participants with either:
+> 1. an existing **testnet subnet** we can use (owner access, or a validator slot), or
+> 2. **test TAO**? I need about 25: 1 for the subnet lock, about 4 for registering one
+>    validator and two miners, 2 for validator stake, and the rest for test payments and a retry.
+>
+> Testnet subnet creation is limited to one every 720 blocks network-wide, and every slot seems
+> to be taken as it opens, so an existing subnet would help most. My testnet coldkey address is
+> `<address>`. Thank you!
+
+If they offer a subnet we don't own: the services standard also lets a **validator** with a
+permit publish a service. Flux would then sign receipts with that validator hotkey, so the
+receipt check would need to trust it instead of the owner hotkey (a small configuration change).
 
 ## 2. What must be built first
 
@@ -90,8 +136,8 @@ Pass criteria are the same as `flux demo`, plus three more:
 
 ## 4. Risks
 
-- The subnet lock cost or rate limit (network registration rate limit 720 blocks) blocks
-  registration. Check the cost first. If needed, wait, or reuse the subnet on the next run.
+- Losing the race for a subnet slot (one every 720 blocks network-wide). Submit as the limit
+  ends. If we lose, wait 2.4 hours, or use a subnet from the organisers.
 - The public RPC rate-limits our polling. Back off, or run a lite node (free, but slow to sync on
   this connection).
 - The reveal doesn't happen. Check that `drand.lastStoredRound` advances and that the commit is in

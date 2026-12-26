@@ -42,10 +42,18 @@ Flux runs against a real subtensor node. Nothing on the chain side is mocked.
   the gateway's btauth/1 signature over that request, so a miner cannot invent calls to frame the
   gateway. The validator fetches each miner's log (btauth/1, permitted validators only), checks
   every signature against the subnet owner hotkey, and compares the calls with the published
-  receipts. Any call older than 15 seconds without a matching receipt marks the gateway as
-  distrusted, and the validator sets no weights. In the demo the real check runs on the live logs.
-  The *attack* is simulated: the demo removes one receipt from the gateway's list and shows the
-  same check flags it.
+  receipts (calls younger than 15 seconds are skipped).
+  A single gap does **not** drop all weights:
+  1. The validator re-fetches each missing receipt by request id, 3 times with backoff
+     (1 s, 2 s, 4 s). A receipt that turns up counts. Lag and network blips end here.
+  2. A gap that survives the retries is a strike. It is cleared if the receipt appears later.
+  3. The gateway is distrusted, and no weights are set, only if the **same** receipt is still
+     missing on 2 separate checks (persistent), or if gaps survive retries in **3 different
+     epochs** within the last 10 (repeated). All four numbers are configurable.
+  In the demo the real check runs on the live logs. The *attacks* are simulated: one receipt is
+  removed from the gateway's list. As a transient gap, the retry fetches it from the gateway and
+  nobody is distrusted. As persistent withholding (the gateway keeps hiding it), the first check
+  only watches, and the second distrusts the gateway.
 - Still open: a gateway that never calls a miner at all (routes every request to others) leaves
   no trace in that miner's log. Hidden tests would show the miner is good, but it earns nothing
   from receipts. A gateway could also sign a failing "timeout" receipt for a call it never made;

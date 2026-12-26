@@ -156,6 +156,8 @@ createServer(async (req, res) => {
       return send(res, 200, { netuid, gateway_hotkey: gateway.address, billing_address: billing.address, price_tao: raoToTao(cfg.gateway.priceRao), checker: checker.name, miners: miners().map(m => ({ uid: m.uid, hotkey: m.hotkey })) })
     }
     if (req.method === 'GET' && url.pathname === '/v1/receipts') {
+      const byId = url.searchParams.get('request_id')
+      if (byId) return send(res, 200, { receipts: (db.prepare('SELECT json FROM receipts WHERE request_id = ? ORDER BY seq').all(byId) as { json: string }[]).map(r => JSON.parse(r.json)) })
       const after = Number(url.searchParams.get('after') ?? 0), limit = Math.min(500, Number(url.searchParams.get('limit') ?? 200))
       const rows = db.prepare('SELECT seq, json FROM receipts WHERE seq > ? ORDER BY seq LIMIT ?').all(after, limit) as { seq: number; json: string }[]
       return send(res, 200, { receipts: rows.map(r => JSON.parse(r.json)), next: rows.at(-1)?.seq ?? after })

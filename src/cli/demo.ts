@@ -12,7 +12,7 @@ import { send, st, metagraph, ownerHotkey, bestBlock, raoToTao, chainId, TAO, ty
 import { openDb } from '../core/db.ts'
 import { verifyReceipt, type Receipt } from '../core/receipts.ts'
 import { weightsFromReceipts } from '../core/weights.ts'
-import { findGaps, type MinerLogEntry } from '../core/minerlog.ts'
+import { findGaps, retryMissing, WithholdingTracker, type MinerLogEntry } from '../core/minerlog.ts'
 import { sign as btSign } from '../core/btauth.ts'
 import { createApiKey } from '../gateway/billing.ts'
 import { generateInvoice } from '../examples/invoice/invoice.ts'
@@ -199,7 +199,25 @@ export async function demo(payment: 'tao' | 'gamma' = 'tao'): Promise<boolean> {
     const goodLog = (await fetch(`http://${goodNeuron.axon!.ip}:${goodNeuron.axon!.port}${target}`, { headers: btSign(vali, { method: 'GET', target, body: new Uint8Array(), receiver: goodNeuron.hotkey }) }).then(r => r.json()) as any).entries as MinerLogEntry[]
     const dropped = receiptsNow.filter(r => !(r.request_id === out.request_id && r.miner_hotkey === goodNeuron.hotkey))
     const gap = findGaps(goodLog, dropped, goodNeuron.hotkey, owner, Date.now(), 0)
-    check(gap.missing.length === 1 && gap.missing[0] === out.request_id, `SIMULATED withholding: with the good miner's receipt for ${out.request_id} removed from the gateway's list, the same check flags it (miner ${gap.minerCount} calls, gateway ${gap.gatewayCount} receipts, missing ${gap.missing.join(', ')})`)
+    const expectedSha = new Map(goodLog.map(e => [e.request_id, e.request_sha256]))
+    const accept = (r: any) => verifyReceipt(r as Receipt, owner, genesis).ok
+    const fastRetry = { retries: 3, backoffMs: 200 }
+    // (a) transient: the receipt is missing from the list, but the real gateway still has it, so a retry finds it
+    const realFetch = async (id: string) => ((await fetch(`${gw}/v1/receipts?request_id=${encodeURIComponent(id)}`).then(r => r.json())) as any).receipts as Receipt[]
+    const transient = await retryMissing(gap.missing, goodNeuron.hotkey, realFetch, accept, expectedSha, fastRetry)
+    const tA = new WithholdingTracker()
+    tA.observe(0, goodNeuron.hotkey, transient.stillMissing)
+    check(gap.missing.length === 1 && transient.found.length === 1 && !tA.verdict(0).distrust, `SIMULATED transient gap: with the good miner's receipt removed from the list, the check sees a gap (miner ${gap.minerCount} calls, ${gap.gatewayCount} receipts), re-fetches it from the gateway by id and finds it after ${transient.attempts} attempt(s); not distrusted`)
+    // (b) persistent: a gateway that keeps hiding it; one check is only watched, the second distrusts
+    const hidingFetch = async (id: string) => (await realFetch(id)).filter(r => !(r.request_id === out.request_id && r.miner_hotkey === goodNeuron.hotkey))
+    const tB = new WithholdingTracker()
+    const c1 = await retryMissing(gap.missing, goodNeuron.hotkey, hidingFetch, accept, expectedSha, fastRetry)
+    tB.observe(0, goodNeuron.hotkey, c1.stillMissing)
+    const v1 = tB.verdict(0)
+    const c2 = await retryMissing(gap.missing, goodNeuron.hotkey, hidingFetch, accept, expectedSha, fastRetry)
+    tB.observe(0, goodNeuron.hotkey, c2.stillMissing)
+    const v2 = tB.verdict(0)
+    check(!v1.distrust && v2.distrust && v2.persistent[0] === out.request_id, `SIMULATED persistent withholding: still missing after ${c1.attempts} retries -> "${v1.reason}"; still missing on the next check -> distrusted ("${v2.reason}")`)
     // independent recomputation: all receipts the gateway published, verified here, -> expected weights
     const all: Receipt[] = ((await fetch(`${gw}/v1/receipts?after=0&limit=500`).then(r => r.json())) as any).receipts
     const ok = all.filter(r => verifyReceipt(r, owner, genesis).ok)
