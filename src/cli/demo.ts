@@ -193,7 +193,8 @@ export async function demo(payment: 'tao' | 'gamma' = 'tao', opts: { commitRevea
     check(noWeightsBefore, 'before any paid request, the validator had set no weights on chain')
     if (cr) {
       const refused = await send(api, stx(api).setWeights(netuid, [goodUid], [65535], 0), keyFromUri(cfg.keys.validatorHot), 'plain setWeights').then(() => '', e => (e as Error).message)
-      check(!!refused && (await weightsRow()).length === 0, `with commit-reveal on, a plain set_weights is refused by the chain (${refused.replace(/^plain setWeights: /, '').slice(0, 60) || 'it was accepted'})`)
+      // (Don't also require "no weights yet": with fast drand the validator's own commit may already be revealed.)
+      check(/Custom error: 255|CommitRevealEnabled/.test(refused), `with commit-reveal on, a plain set_weights is refused by the chain (${refused.replace(/^plain setWeights: /, '').slice(0, 60) || 'it was accepted'})`)
     }
     const reqBlock = await bestBlock(api)
     const statusFile = join(fluxHome(), 'validator-status.json')
