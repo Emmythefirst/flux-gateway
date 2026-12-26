@@ -1,0 +1,24 @@
+subtensorModule.feedTaoUsdPrice(price:u64)
+subtensorModule.mintGamma(hotkey:AccountId32, netuid:u16, amount:u64, minAmountOut:u64, dailySpendCap:Option<u64>)
+subtensorModule.spendGamma(service:AccountId32, netuid:u16, amount:u64)
+subtensorModule.setService(netuid:u16, hotkey:AccountId32, url:Bytes)
+adminUtils.sudoSetGammaEnabled(enabled:bool)
+adminUtils.sudoSetSubnetGammaEnabled(netuid:u16, enabled:bool)
+adminUtils.sudoSetTaoUsdPriceOracle(oracle:Option<AccountId32>)
+netuid 2 GammaEnabled true SubnetGammaEnabled true
+enabled: GammaEnabled true SubnetGammaEnabled true
+price fed [ '{"price":"400,000,000,000"}' ] state {"accepted":400000000000,"feed":400000000000,"fedAt":1388}
+service set [
+  '{"netuid":"2","hotkey":"5CkueKaqkadLg5ueriCxNJe2ZGPrkAR1xFVBWMdERToVDLeQ","url":"http://127.0.0.1:8080/services.json"}'
+]
+quote for 1 TAO undefined
+minted [
+  '{"netuid":"2","coldkey":"5DPp7UHoKA3sDAmugw8sy8BAe5pfLDaTGibDUdUF3bwjGr7W","hotkey":"5Dteh3anSN4tTD8QEbxnRCtETffsopzfCuXEn3Am4H8Yf29e","dailySpendCap":null,"tao":"1,000,000,000","alpha":"88,332,463","value":"428,634,090","gamma":"171,453,636,000"}'
+]
+deposit {"coldkey":"5DPp7UHoKA3sDAmugw8sy8BAe5pfLDaTGibDUdUF3bwjGr7W","balance":338863844400,"dailySpendCap":null}
+spent [
+  '{"netuid":"2","hotkey":"5Dteh3anSN4tTD8QEbxnRCtETffsopzfCuXEn3Am4H8Yf29e","service":"5CkueKaqkadLg5ueriCxNJe2ZGPrkAR1xFVBWMdERToVDLeQ","amount":"500,000,000"}'
+]
+GammaSpent(netuid 2, service owner hotkey, spender) 0 -> 500000000 (delta 0.5 gamma)
+RegisteredSubnetCounter 1 spender free TAO 0
+services [[["2","5CkueKaqkadLg5ueriCxNJe2ZGPrkAR1xFVBWMdERToVDLeQ"],{"url":"http://127.0.0.1:8080/services.json"}]]

@@ -13,10 +13,12 @@ export interface FluxConfig {
    * Secret URIs for each role. On the LOCAL chain these are public dev paths (//FluxOwner …),
    * worthless anywhere else. For testnet, put real secrets in env vars (FLUX_KEY_<ROLE>), never here.
    */
-  keys: Record<'ownerCold' | 'ownerHot' | 'validatorCold' | 'validatorHot' | 'minerGoodCold' | 'minerGoodHot' | 'minerBadCold' | 'minerBadHot' | 'customer' | 'billing', string>
-  gateway: { port: number; priceRao: number; minerTimeoutMs: number; auditRetentionSec: number; rateLimit: { capacity: number; refillPerSec: number } }
+  keys: Record<'ownerCold' | 'ownerHot' | 'validatorCold' | 'validatorHot' | 'minerGoodCold' | 'minerGoodHot' | 'minerBadCold' | 'minerBadHot' | 'customer' | 'billing' | 'oracle', string>
+  gateway: { port: number; priceRao: number; priceGamma: number; publicUrl?: string; minerTimeoutMs: number; auditRetentionSec: number; rateLimit: { capacity: number; refillPerSec: number } }
   miners: { axonIp: string; goodPort: number; badPort: number }
   validator: { intervalSec: number; sampleRate: number; crossCheckTolerance: number }
+  /** LOCAL ONLY: the simulated TAO/USD price the dev oracle feeds, in US dollars. */
+  localTaoUsd: number
 }
 
 export const fluxHome = (): string => resolve(process.env.FLUX_HOME ?? '.flux')
@@ -35,17 +37,21 @@ export function defaultConfig(): FluxConfig {
       minerGoodCold: '//FluxMinerGood', minerGoodHot: '//FluxMinerGood/hot',
       minerBadCold: '//FluxMinerBad', minerBadHot: '//FluxMinerBad/hot',
       customer: '//FluxCustomer', billing: '//FluxGatewayBilling',
+      oracle: '//FluxOracle', // LOCAL ONLY: feeds a simulated TAO/USD price (testnet has a real oracle)
     },
-    gateway: { port: 8080, priceRao: 10_000_000, minerTimeoutMs: 5000, auditRetentionSec: 3600, rateLimit: { capacity: 10, refillPerSec: 1 } },
+    gateway: { port: 8080, priceRao: 10_000_000, priceGamma: 10_000_000, minerTimeoutMs: 5000, auditRetentionSec: 3600, rateLimit: { capacity: 10, refillPerSec: 1 } },
     // The chain rejects exactly 127.0.0.1 as an axon IP; 127.0.0.2 is still loopback on Linux.
     miners: { axonIp: '127.0.0.2', goodPort: 8091, badPort: 8092 },
     validator: { intervalSec: 5, sampleRate: 0.5, crossCheckTolerance: 0.5 },
+    localTaoUsd: 400,
   }
 }
 
 export function loadConfig(): FluxConfig {
   if (!existsSync(configPath())) throw new Error(`no config at ${configPath()}; run \`npm run flux -- init\` first`)
-  const cfg = { ...defaultConfig(), ...JSON.parse(readFileSync(configPath(), 'utf8')) } as FluxConfig
+  const file = JSON.parse(readFileSync(configPath(), 'utf8'))
+  const d = defaultConfig()
+  const cfg = { ...d, ...file, keys: { ...d.keys, ...file.keys }, gateway: { ...d.gateway, ...file.gateway }, validator: { ...d.validator, ...file.validator } } as FluxConfig
   for (const role of Object.keys(cfg.keys) as (keyof FluxConfig['keys'])[]) {
     const env = process.env[`FLUX_KEY_${role.replace(/[A-Z]/g, c => '_' + c).toUpperCase()}`]
     if (env) cfg.keys[role] = env

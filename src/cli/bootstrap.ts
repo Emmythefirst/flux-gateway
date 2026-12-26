@@ -75,10 +75,26 @@ export async function bootstrapLocal(api: Api, cfg: FluxConfig, log: (s: string)
 
   // LOCAL ONLY: the freeze window equals the localnet tempo, so owner hyperparameter changes are
   // always frozen. Root (//Alice, sudo on localnet) sets it to 0. Then the OWNER turns commit-reveal off.
+  if (Number((await q.adminFreezeWindow()).toString()) >= Number((await q.tempo(netuid)).toString())) await send(api, api.tx.sudo.sudo(api.tx.adminUtils.sudoSetAdminFreezeWindow(0)), alice, 'freeze window')
   if ((await q.commitRevealWeightsEnabled(netuid)).isTrue) {
-    if (Number((await q.adminFreezeWindow()).toString()) >= Number((await q.tempo(netuid)).toString())) await send(api, api.tx.sudo.sudo(api.tx.adminUtils.sudoSetAdminFreezeWindow(0)), alice, 'freeze window')
     await send(api, api.tx.adminUtils.sudoSetCommitRevealWeightsEnabled(netuid, false), owner.cold, 'commit-reveal off')
     log('commit-reveal turned off for the local demo (owner hyperparameter)')
   }
+
+  // Gamma + subnet-service standard. Testnet already has gamma on network-wide and a real oracle;
+  // on the LOCAL chain root turns gamma on and appoints a dev oracle that feeds a simulated price.
+  const a: any = api.tx.adminUtils
+  const oracle = keyFromUri(k.oracle)
+  if ((await q.gammaEnabled()).isFalse) { await send(api, api.tx.sudo.sudo(a.sudoSetGammaEnabled(true)), alice, 'gamma on'); log('gamma enabled network-wide (root, localnet)') }
+  if ((await q.taoUsdPriceOracle()).toString() !== oracle.address) {
+    if ((await free(oracle.address)) < TAO) await send(api, api.tx.balances.transferKeepAlive(oracle.address, 10n * TAO), alice, 'fund oracle')
+    await send(api, api.tx.sudo.sudo(a.sudoSetTaoUsdPriceOracle(oracle.address)), alice, 'oracle')
+    log(`dev oracle ${oracle.address.slice(0, 8)}… appointed (root, localnet); it feeds a SIMULATED $${cfg.localTaoUsd}/TAO`)
+  }
+  await send(api, t.feedTaoUsdPrice(BigInt(Math.round(cfg.localTaoUsd * 1e9))), oracle, 'feed price')
+  if ((await q.subnetGammaEnabled(netuid)).isFalse) { await send(api, a.sudoSetSubnetGammaEnabled(netuid, true), owner.cold, 'subnet gamma on'); log('gamma enabled on the subnet (owner hyperparameter)') }
+  const url = `${cfg.gateway.publicUrl ?? `http://127.0.0.1:${cfg.gateway.port}`}/services.json`
+  const current: any = (await q.services(netuid, owner.hot.address)).toHuman()
+  if (current?.url !== url) { await send(api, t.setService(netuid, owner.hot.address, url), owner.cold, 'setService'); log(`service published on chain: ${url}`) }
   return netuid
 }

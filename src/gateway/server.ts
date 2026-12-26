@@ -4,6 +4,13 @@
 //   GET  /v1/receipts    signed receipts (hashes only), public, for validators and auditors
 //   GET  /v1/audit/:id   raw bodies for one request, btauth/1-signed by a permitted validator only
 //   GET  /v1/info        netuid, gateway hotkey, billing address, price, miners
+//   Subnet-service standard (docs/guides/services.mdx): customers may instead pay with gamma spent at
+//   this hotkey on chain and sign requests with btauth/1 (no API key needed):
+//   GET  /services.json  services document (published on chain with set_service)
+//   GET  /openapi.json   OpenAPI 3.1 spec of the paid operations
+//   GET  /pricing.json   prices
+//   GET  /v1/gamma/balance?hotkey=<ss58>   balance in the standard's shape
+//   POST /v1/keys        btauth-signed by a hotkey: an API key paid from that hotkey's gamma
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { loadConfig, dbPath } from '../core/config.ts'
 import { cryptoReady, keyFromUri, randomId, sha256Hex, verifySr25519 } from '../core/crypto.ts'
@@ -13,8 +20,9 @@ import { sign as btSign, verify as btVerify, AuthError, NonceStore } from '../co
 import { signReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt, type CallStatus } from '../core/receipts.ts'
 import type { Checker, CheckResult } from '../checker/types.ts'
 import { invoiceChecker } from '../examples/invoice/checker.ts'
-import { reserve, refund, settle, balance, lookupApiKey, type ApiKeyRow } from './billing.ts'
-import { watchDeposits } from './deposits.ts'
+import { reserve, refund, settle, balance, lookupApiKey, createApiKey, gammaAccount, isGammaAccount, gammaBalanceDoc, type ApiKeyRow } from './billing.ts'
+import { watchPayments } from './deposits.ts'
+import { servicesDocument, openApiSpec, pricingDocument } from './service-docs.ts'
 
 const cfg = loadConfig()
 if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
@@ -33,7 +41,7 @@ const genesis = await chainId(api)
 const knownGenesis = kvGet(db, 'chain.id')
 if (knownGenesis !== genesis && (knownGenesis || kvGet(db, 'chain.genesis'))) {
   console.log(`new chain instance detected: clearing deposits, credit, receipts and audit data from the old chain`)
-  db.exec("DELETE FROM deposits; DELETE FROM accounts; DELETE FROM requests; DELETE FROM receipts; DELETE FROM audit; DELETE FROM kv WHERE k LIKE 'deposits.%';")
+  db.exec("DELETE FROM deposits; DELETE FROM accounts; DELETE FROM requests; DELETE FROM receipts; DELETE FROM audit; DELETE FROM gamma_totals; DELETE FROM kv WHERE k LIKE 'deposits.%';")
 }
 kvSet(db, 'chain.id', genesis)
 
@@ -44,8 +52,11 @@ await refresh()
 setInterval(() => refresh().catch(e => console.error('metagraph refresh failed', e.message)), 15_000).unref()
 const miners = () => neurons.filter(n => n.axon && n.hotkey !== gateway.address)
 
-// ---- deposits ----
-await watchDeposits(api, db, billing.address, (from, amt) => console.log(`credited deposit ${raoToTao(amt)} TAO from ${from.slice(0, 8)}…`))
+// ---- payments: test-TAO deposits and gamma spent at this service, from finalized blocks ----
+await watchPayments(api, db, { billingAddress: billing.address, serviceHotkey: gateway.address, netuid }, (kind, who, amt) =>
+  console.log(kind === 'tao' ? `credited deposit ${raoToTao(amt)} TAO from ${who.slice(0, 8)}…` : `credited ${amt / 1e9} gamma spent at this service by hotkey ${who.slice(0, 8)}…`))
+const priceFor = (account: string) => (isGammaAccount(account) ? cfg.gateway.priceGamma : cfg.gateway.priceRao)
+const charged = (account: string, units: number) => (isGammaAccount(account) ? { charged_gamma: String(units / 1e9), charged_usd: (units / 1e9).toFixed(2) } : { charged_tao: raoToTao(units) })
 
 // ---- rate limit: token bucket per API key ----
 const buckets = new Map<string, { tokens: number; at: number }>()
@@ -88,8 +99,8 @@ async function callMiner(m: Neuron, requestId: string, body: Buffer, request: un
 async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?: string): Promise<{ status: number; body: unknown }> {
   const ms = miners()
   if (ms.length === 0) return { status: 503, body: { error: 'no_miners' } }
-  const price = cfg.gateway.priceRao
-  if (!reserve(db, key.customer_address, price)) return { status: 402, body: { error: 'insufficient_balance', deposit_to: billing.address, price_tao: raoToTao(price) } }
+  const price = priceFor(key.customer_address)
+  if (!reserve(db, key.customer_address, price)) return { status: 402, body: isGammaAccount(key.customer_address) ? { error: 'insufficient_balance', spend_gamma_at: gateway.address, netuid, price_gamma: String(price / 1e9) } : { error: 'insufficient_balance', deposit_to: billing.address, price_tao: raoToTao(price) } }
   const requestId = randomId('req')
   const body = Buffer.from(JSON.stringify({ request_id: requestId, text: request.text }))
   const results = await Promise.all(ms.map(m => callMiner(m, requestId, body, request)))
@@ -116,8 +127,8 @@ async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?
     db.exec('COMMIT')
   } catch (e) { db.exec('ROLLBACK'); throw e }
   for (const r of results) console.log(`${requestId} uid ${r.miner.uid} ${r.status} ${r.check.pass ? 'PASS' : 'FAIL'} score=${r.check.score} ${r.latency}ms: ${r.check.reason}`)
-  if (!paid) return { status: 502, body: { error: 'no_passing_answer', request_id: requestId, charged_tao: '0', reasons: results.map(r => ({ miner_uid: r.miner.uid, reason: r.check.reason })), receipts } }
-  return { status: 200, body: { request_id: requestId, result: winner.answer, miner_hotkey: winner.miner.hotkey, miner_uid: winner.miner.uid, score: winner.check.score, charged_tao: raoToTao(price), receipts } }
+  if (!paid) return { status: 502, body: { error: 'no_passing_answer', request_id: requestId, ...charged(key.customer_address, 0), reasons: results.map(r => ({ miner_uid: r.miner.uid, reason: r.check.reason })), receipts } }
+  return { status: 200, body: { request_id: requestId, result: winner.answer, miner_hotkey: winner.miner.hotkey, miner_uid: winner.miner.uid, score: winner.check.score, ...charged(key.customer_address, price), receipts } }
 }
 setInterval(() => db.prepare('DELETE FROM audit WHERE expires_at < ?').run(Math.floor(Date.now() / 1000)), 60_000).unref()
 
@@ -130,6 +141,13 @@ const readBody = (req: IncomingMessage, limit = 64 * 1024) => new Promise<Buffer
 })
 const apiKey = (req: IncomingMessage) => { const m = /^Bearer\s+(\S+)$/.exec(req.headers.authorization ?? ''); return m ? lookupApiKey(db, m[1]) : undefined }
 const auditNonces = new NonceStore()
+const customerNonces = new NonceStore()
+const hasBtauth = (req: IncomingMessage) => typeof req.headers['x-bittensor-signature'] === 'string'
+/** A customer hotkey signing with btauth/1, receiver = this service's hotkey. Customer hotkeys are standard sr25519. */
+function hotkeyCaller(req: IncomingMessage, body: Uint8Array): string {
+  return btVerify(req.headers, body, { method: req.method!, target: req.url!, self: gateway.address, trustedScheme: () => 'sr25519', nonceStore: customerNonces })
+}
+const baseUrl = cfg.gateway.publicUrl ?? `http://127.0.0.1:${cfg.gateway.port}`
 
 createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://x')
@@ -153,16 +171,37 @@ createServer(async (req, res) => {
       console.log(`audit ${id} served to validator ${who.slice(0, 8)}…`)
       return send(res, 200, { request_id: id, request_body: rows.find(r => r.miner_hotkey === '')?.body, responses: Object.fromEntries(rows.filter(r => r.miner_hotkey).map(r => [r.miner_hotkey, r.body])) })
     }
-    const key = apiKey(req)
+    if (req.method === 'GET' && url.pathname === '/services.json') return send(res, 200, servicesDocument(baseUrl, netuid, gateway.address))
+    if (req.method === 'GET' && url.pathname === '/openapi.json') return send(res, 200, openApiSpec(baseUrl))
+    if (req.method === 'GET' && url.pathname === '/pricing.json') return send(res, 200, pricingDocument(cfg.gateway.priceGamma, cfg.gateway.priceRao))
+    if (req.method === 'GET' && url.pathname === '/v1/gamma/balance') {
+      const hk = url.searchParams.get('hotkey') ?? ''
+      if (!/^[1-9A-HJ-NP-Za-km-z]{46,48}$/.test(hk)) return send(res, 400, { error: 'hotkey must be an ss58 address' })
+      return send(res, 200, gammaBalanceDoc(db, hk))
+    }
+    // who is calling: an API key, or a hotkey signing with btauth/1 (paid from its gamma)
+    const rawBody = req.method === 'POST' ? await readBody(req) : Buffer.alloc(0)
+    let key = apiKey(req)
+    if (!key && hasBtauth(req) && url.pathname.startsWith('/v1/')) {
+      let hk: string
+      try { hk = hotkeyCaller(req, rawBody) } catch (e) { return send(res, e instanceof AuthError ? 401 : 400, { error: (e as Error).message }) }
+      if (req.method === 'POST' && url.pathname === '/v1/keys') {
+        const created = createApiKey(db, gammaAccount(hk))
+        console.log(`API key ${created.id} created for gamma hotkey ${hk.slice(0, 8)}…`)
+        return send(res, 201, { id: created.id, key: created.key, hotkey: hk, usage: 'Authorization: Bearer <key> on /v1/extract; requests are paid from this hotkey\'s gamma at this service' })
+      }
+      key = { id: `hk:${hk}`, customer_address: gammaAccount(hk) }
+    }
     if (url.pathname.startsWith('/v1/') && !key) return send(res, 401, { error: 'invalid_api_key' })
     if (req.method === 'GET' && url.pathname === '/v1/balance') {
+      if (isGammaAccount(key!.customer_address)) return send(res, 200, gammaBalanceDoc(db, key!.customer_address.slice('gamma:'.length)))
       const b = balance(db, key!.customer_address)
       return send(res, 200, { customer_address: key!.customer_address, remaining_tao: raoToTao(b.credit_rao), spent_tao: raoToTao(b.spent_rao), deposit_to: billing.address })
     }
     if (req.method === 'POST' && url.pathname === '/v1/extract') {
       if (!allow(key!.id)) return send(res, 429, { error: 'rate_limited' })
       let payload: any
-      try { payload = JSON.parse((await readBody(req)).toString('utf8')) } catch { return send(res, 400, { error: 'invalid_json' }) }
+      try { payload = JSON.parse(rawBody.toString('utf8')) } catch { return send(res, 400, { error: 'invalid_json' }) }
       if (typeof payload?.text !== 'string' || !payload.text.trim() || payload.text.length > 32_000) return send(res, 400, { error: 'text must be a non-empty string up to 32000 chars' })
       const ik = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].slice(0, 200) : undefined
       if (ik) {

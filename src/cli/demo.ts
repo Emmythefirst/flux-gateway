@@ -3,6 +3,8 @@
 // gateway's signed receipts (checked against the owner hotkey read from chain) and requires the
 // on-chain weights to equal that result.
 import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { defaultConfig, saveConfig, loadConfig, fluxHome, dbPath } from '../core/config.ts'
 import { cryptoReady, keyFromUri } from '../core/crypto.ts'
@@ -35,7 +37,22 @@ async function until<T>(fn: () => Promise<T | undefined>, timeoutMs: number, eve
   return undefined
 }
 
-export async function demo(): Promise<boolean> {
+interface Customer { unit: 'TAO' | 'gamma'; price: number; chargedField: string; call(body: unknown, idem?: string): Promise<{ status: number; body: any }>; balance(): Promise<number> }
+
+/** Runs the official btcli (from the Python SDK) against the local chain with a demo-only wallet folder. */
+function btcliRunner(cfg: { ws: string }, walletPath: string) {
+  const bin = process.env.FLUX_BTCLI ?? '.venv/bin/btcli'
+  if (!existsSync(bin)) throw new Error(`btcli not found at ${bin}; run \`npm run py:setup\` (needed for --gamma)`)
+  const run = (args: string[]) => new Promise<{ code: number; out: string; err: string }>(resolve => {
+    const p = spawn(bin, ['-n', cfg.ws, '--wallet-path', walletPath, '-w', 'customer', ...args], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let out = '', err = ''
+    p.stdout.on('data', d => (out += d)); p.stderr.on('data', d => (err += d))
+    p.on('close', code => resolve({ code: code ?? 1, out, err }))
+  })
+  return { run, json: async (args: string[]) => { const r = await run([...args, '--json']); let json: any; try { json = JSON.parse(r.out) } catch { json = undefined } return { ...r, json } } }
+}
+
+export async function demo(payment: 'tao' | 'gamma' = 'tao'): Promise<boolean> {
   const t0 = Date.now()
   // ---- fresh state: own FLUX_HOME, new config and database, new chain ----
   process.env.FLUX_HOME = join(process.env.FLUX_HOME ?? '.flux', 'demo')
@@ -44,7 +61,8 @@ export async function demo(): Promise<boolean> {
   saveConfig({ ...base, validator: { ...base.validator, sampleRate: 1, intervalSec: 3 } }) // audit every paid request
   const cfg = loadConfig()
   await cryptoReady()
-  say(c.bold('Flux demo: fresh local chain, all five loop steps, commit-reveal off'))
+  say(c.bold(`Flux demo: fresh local chain, all five loop steps, paid with ${payment === 'tao' ? 'test TAO (API key)' : 'gamma via the official btcli'}, commit-reveal off`))
+  if (payment === 'gamma') say(c.dim('The TAO/USD price on the local chain is fed by a SIMULATED dev oracle; testnet has a real one.'))
   say(c.dim(`state in ${fluxHome()}, service logs in ${join(fluxHome(), 'logs')}`))
   let api: Api | undefined
   let stack: Stack | undefined
@@ -70,23 +88,62 @@ export async function demo(): Promise<boolean> {
     const noWeightsBefore = (await weightsRow()).length === 0
 
     // ---- 1 ----
-    step(1, 'Customer sends a request with an API key')
-    const customer = keyFromUri(cfg.keys.customer)
-    const { key } = createApiKey(openDb(dbPath()), customer.address)
-    const auth = { authorization: `Bearer ${key}` }
-    const bal = async () => Number(((await fetch(`${gw}/v1/balance`, { headers: auth }).then(r => r.json())) as any).remaining_tao)
     const { request } = generateInvoice(Math.floor(Math.random() * 1e9))
-    const post = (body: unknown, headers: Record<string, string> = {}) => fetch(`${gw}/v1/extract`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) })
-    check((await post(request)).status === 401, 'request without an API key is refused (401)')
-    check((await post(request, { authorization: 'Bearer flux_sk_wrong' })).status === 401, 'request with a wrong API key is refused (401)')
-    check((await post(request, auth)).status === 402, 'request with a valid key but no credit is refused (402 insufficient_balance)')
-    await send(api, api.tx.balances.transferKeepAlive(gwInfo.billing_address, 1n * TAO), customer, 'deposit')
-    const credited = await until(async () => ((await bal()) >= 1 ? true : undefined), 90_000)
-    check(!!credited, `1 test TAO deposited on chain is credited after finality (balance ${await bal()} TAO)`)
     const idem = `demo-${Date.now()}`
-    const res = await post(request, { ...auth, 'idempotency-key': idem })
-    const out: any = await res.json()
-    check(res.status === 200, `request with the API key is accepted (HTTP ${res.status}, ${out.request_id})`)
+    let customer: Customer
+    if (payment === 'tao') {
+      step(1, 'Customer sends a request with an API key')
+      const ck = keyFromUri(cfg.keys.customer)
+      const { key } = createApiKey(openDb(dbPath()), ck.address)
+      const auth = { authorization: `Bearer ${key}` }
+      const post = (body: unknown, headers: Record<string, string> = {}) => fetch(`${gw}/v1/extract`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) })
+      customer = {
+        unit: 'TAO', price: cfg.gateway.priceRao / 1e9, chargedField: 'charged_tao',
+        call: async (body, ik) => { const r = await post(body, { ...auth, ...(ik ? { 'idempotency-key': ik } : {}) }); return { status: r.status, body: await r.json() } },
+        balance: async () => Number(((await fetch(`${gw}/v1/balance`, { headers: auth }).then(r => r.json())) as any).remaining_tao),
+      }
+      check((await post(request)).status === 401, 'request without an API key is refused (401)')
+      check((await post(request, { authorization: 'Bearer flux_sk_wrong' })).status === 401, 'request with a wrong API key is refused (401)')
+      check((await post(request, auth)).status === 402, 'request with a valid key but no credit is refused (402 insufficient_balance)')
+      await send(api, api.tx.balances.transferKeepAlive(gwInfo.billing_address, 1n * TAO), ck, 'deposit')
+      const credited = await until(async () => ((await customer.balance()) >= 1 ? true : undefined), 90_000)
+      check(!!credited, `1 test TAO deposited on chain is credited after finality (balance ${await customer.balance()} TAO)`)
+    } else {
+      step(1, 'Customer pays with gamma and calls Flux with the official btcli (subnet-service standard)')
+      const bt = btcliRunner(cfg, join(fluxHome(), 'wallets'))
+      const seeds = { cold: '0x' + randomBytes(32).toString('hex'), hot: '0x' + randomBytes(32).toString('hex') }
+      await bt.run(['wallet', 'regen-coldkey', '-w', 'customer', '--seed', seeds.cold, '--no-password'])
+      await bt.run(['wallet', 'regen-hotkey', '-w', 'customer', '-H', 'spend', '--seed', seeds.hot])
+      const cold = keyFromUri(seeds.cold), spendHot = keyFromUri(seeds.hot)
+      await send(api, api.tx.balances.transferKeepAlive(cold.address, 5n * TAO), keyFromUri('//Alice'), 'fund customer')
+      info(`btcli wallet "customer" (coldkey ${cold.address.slice(0, 8)}…, spending hotkey ${spendHot.address.slice(0, 8)}…) funded with 5 test TAO`)
+      const shown = await bt.json(['service', 'show', '--netuid', String(netuid)])
+      const ops = JSON.stringify(shown.json ?? {})
+      check(shown.code === 0 && ops.includes('extract-invoice') && ops.includes(gwInfo.gateway_hotkey), `btcli service show finds Flux on chain as the subnet owner's service, with extract-invoice (${shown.code === 0 ? 'ok' : shown.err.slice(0, 120)})`)
+      const unsigned = await fetch(`${gw}/v1/extract`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request) })
+      check(unsigned.status === 401, 'a request with neither a hotkey signature nor an API key is refused (401)')
+      customer = {
+        unit: 'gamma', price: cfg.gateway.priceGamma / 1e9, chargedField: 'charged_gamma',
+        call: async (body, ik) => {
+          const args = ['-H', 'spend', 'service', 'call', '--netuid', String(netuid), 'extract-invoice', '--text', String((body as any).text), ...(ik ? ['--idempotency-key', ik] : [])]
+          const r = await bt.json(args)
+          if (r.code === 0) return { status: r.json.status, body: r.json.body }
+          const e = (() => { try { return JSON.parse(r.err) } catch { return {} } })() as any
+          return { status: Number(e.status ?? 0), body: e.body ?? e }
+        },
+        balance: async () => Number((await bt.json(['-H', 'spend', 'service', 'balance', '--netuid', String(netuid)])).json?.remaining_usd ?? NaN),
+      }
+      const early = await customer.call(request)
+      check(early.status === 402, `btcli service call before paying is refused (HTTP ${early.status} ${early.body?.error ?? ''})`)
+      const mint = await bt.run(['gamma', 'mint', '--netuid', String(netuid), '--hotkey', 'spend', '--amount-tao', '1', '-y'])
+      const spend = await bt.run(['-H', 'spend', 'gamma', 'spend', '--netuid', String(netuid), '--service-hotkey', gwInfo.gateway_hotkey, '--amount-gamma', '1', '-y'])
+      check(mint.code === 0 && spend.code === 0, `btcli gamma mint (1 TAO -> gamma) and btcli gamma spend (1 gamma at Flux's hotkey) succeeded on chain`)
+      const credited = await until(async () => ((await customer.balance()) >= 1 ? true : undefined), 90_000, 2000)
+      check(!!credited, `the gateway credited the spend from a finalized block; btcli service balance shows $${await customer.balance()}`)
+    }
+    const res = await customer.call(request, idem)
+    const out: any = res.body
+    check(res.status === 200, `request accepted (HTTP ${res.status}, ${out?.request_id})`)
 
     // ---- 2 ----
     step(2, 'Gateway sends it to a good and a bad miner')
@@ -103,14 +160,14 @@ export async function demo(): Promise<boolean> {
     check(!!good && good.pass && good.score === 1, `good miner passed: "${good?.reason}"`)
 
     // ---- 4 ----
-    step(4, 'Customer receives the good answer and is charged in test TAO')
+    step(4, `Customer receives the good answer and is charged in ${customer.unit === 'TAO' ? 'test TAO' : 'gamma'}`)
     check(out.miner_uid === goodUid && good?.chosen === true && bad?.chosen === false, `the answer returned is the good miner's (${out.result?.invoice_number}, total ${out.result?.total} ${out.result?.currency})`)
-    const afterCharge = await bal()
-    check(out.charged_tao === raoToTao(cfg.gateway.priceRao) && Math.abs(1 - afterCharge - cfg.gateway.priceRao / 1e9) < 1e-9, `charged ${out.charged_tao} TAO; balance 1 -> ${afterCharge} TAO`)
-    const again: any = await post(request, { ...auth, 'idempotency-key': idem }).then(r => r.json())
-    check(again.replayed === true && again.request_id === out.request_id && (await bal()) === afterCharge, 'duplicate request (same Idempotency-Key) returns the same answer and is not charged again')
-    const junk = await post({ text: 'hello, this is not an invoice' }, auth)
-    check(junk.status === 502 && (await bal()) === afterCharge, 'a request no miner can answer (both fail) is not charged (502 no_passing_answer)')
+    const afterCharge = await customer.balance()
+    check(Number(out[customer.chargedField]) === customer.price && Math.abs(1 - afterCharge - customer.price) < 1e-9, `charged ${out[customer.chargedField]} ${customer.unit}; balance 1 -> ${afterCharge} ${customer.unit === 'TAO' ? 'TAO' : 'USD of gamma'}`)
+    const again = await customer.call(request, idem)
+    check(again.body?.replayed === true && again.body?.request_id === out.request_id && (await customer.balance()) === afterCharge, 'duplicate request (same Idempotency-Key) returns the same answer and is not charged again')
+    const junk = await customer.call({ text: 'hello, this is not an invoice' })
+    check(junk.status === 502 && (await customer.balance()) === afterCharge, 'a request no miner can answer (both fail) is not charged (502 no_passing_answer)')
 
     // ---- 5 ----
     step(5, "Validator sets weights from the gateway's receipts, rewarding the good miner")

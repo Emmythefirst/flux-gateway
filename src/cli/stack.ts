@@ -7,7 +7,7 @@ import { fluxHome } from '../core/config.ts'
 export interface Stack { stop(): Promise<void>; procs: { name: string; proc: ChildProcess }[] }
 
 /** mode 'console' prints prefixed output; 'files' writes each service to <FLUX_HOME>/logs/<name>.log */
-export async function startServices(mode: 'console' | 'files', color: Record<string, (s: string) => string> = {}): Promise<Stack> {
+export async function startServices(mode: 'console' | 'files', color: Record<string, (s: string) => string> = {}, local = true): Promise<Stack> {
   const logDir = join(fluxHome(), 'logs')
   mkdirSync(logDir, { recursive: true })
   const procs: { name: string; proc: ChildProcess }[] = []
@@ -25,6 +25,7 @@ export async function startServices(mode: 'console' | 'files', color: Record<str
     procs.push({ name, proc })
   }
   const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+  if (local) run('oracle', 'src/oracle/feeder.ts', []) // simulated price, local chain only
   run('miner:good', 'src/miner/server.ts', ['good'])
   run('miner:bad', 'src/miner/server.ts', ['bad'])
   await sleep(1500)

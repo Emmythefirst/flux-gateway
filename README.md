@@ -25,6 +25,8 @@ You need:
 npm install
 npm run flux -- demo      # ONE command: fresh local chain, subnet, 2 miners, gateway, validator,
                           # then all five loop steps with PASS/FAIL for each (about 2 minutes)
+npm run flux -- demo --gamma   # the same loop, paid with gamma by a customer using the official btcli
+                               # (needs `npm run py:setup` once, for btcli)
 npm test                  # unit tests (run `npm run py:setup` first for the Python interop tests)
 npm run flux -- start     # or: keep the whole stack running for your own requests
 ```
@@ -51,7 +53,13 @@ Notes:
    receipts, the validator sets no weights. The demo recomputes the weights from the receipts on its
    own and checks that they equal what is on chain.
 
+Customers can pay two ways: test TAO deposited on chain with an API key, or **gamma** spent at
+the Flux service hotkey, as defined by Bittensor's subnet-service standard. Flux publishes a services
+document on chain, so `btcli service show/call/balance` work against it with no Flux-specific
+client. See [docs/gamma-and-services.md](docs/gamma-and-services.md).
+
 What is real and what is not: [docs/real-vs-simulated.md](docs/real-vs-simulated.md).
+Testnet plan and how to get test TAO: [docs/testnet-plan.md](docs/testnet-plan.md).
 
 ## Keys
 

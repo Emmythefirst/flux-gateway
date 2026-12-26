@@ -27,6 +27,10 @@ Flux runs against a real subtensor node. Nothing on the chain side is mocked.
   owner hyperparameter changes would always be frozen. Testnet does not need this.
 - **Fast blocks.** 0.25-second blocks, so the 100-block weights rate limit takes about 25 seconds
   instead of about 20 minutes.
+- **TAO/USD price on the local chain is simulated.** Minting gamma needs a TAO/USD price. On the
+  local chain, root appoints a dev oracle (`//FluxOracle`) that feeds a fixed $400/TAO every 30
+  seconds. Testnet already has a real oracle. Everything else about gamma (`set_service`, mint,
+  spend, `GammaSpent`, btcli discovery and calls) is real.
 - **Dev keys.** `//Alice` and the `//Flux…` keys are public dev keys, valid only on a local chain.
   Flux refuses to use them on any other network.
 - **The example task is deliberately simple.** The "bad" miner makes one fixed mistake (it drops

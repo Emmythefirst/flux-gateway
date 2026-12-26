@@ -46,6 +46,11 @@ CREATE TABLE IF NOT EXISTS audit (       -- raw bodies kept briefly so validator
   expires_at INTEGER NOT NULL,
   PRIMARY KEY (request_id, miner_hotkey)
 );
+CREATE TABLE IF NOT EXISTS gamma_totals (   -- last GammaSpent total read per spending hotkey
+  hotkey TEXT PRIMARY KEY,
+  total INTEGER NOT NULL,             -- gamma units (10^9 per gamma = per US dollar)
+  counter INTEGER NOT NULL            -- the subnet's RegisteredSubnetCounter when it was read
+);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 `
 

@@ -2,6 +2,7 @@
 //   flux init    write .flux/config.json for the local chain
 //   flux start   start the local chain if needed, set up the subnet, run miners + gateway + validator
 //   flux demo    one command: fresh local chain, all five loop steps, PASS/FAIL for each
+//   flux demo --gamma   the same, paid with gamma by a customer using the official btcli
 //   flux key <customer-ss58>   create an API key for a customer address
 import { existsSync } from 'node:fs'
 import { configPath, defaultConfig, loadConfig, saveConfig, dbPath } from '../core/config.ts'
@@ -43,6 +44,6 @@ async function key(addr: string) {
 }
 
 const [cmd, ...args] = process.argv.slice(2)
-const cmds: Record<string, () => Promise<unknown>> = { init, start, demo, key: () => key(args[0]) }
-if (!cmds[cmd]) { say('usage: flux init | start | demo | key <customer-ss58>'); process.exit(1) }
+const cmds: Record<string, () => Promise<unknown>> = { init, start, demo: () => demo(args.includes('--gamma') ? 'gamma' : 'tao'), key: () => key(args[0]) }
+if (!cmds[cmd]) { say('usage: flux init | start | demo [--gamma] | key <customer-ss58>'); process.exit(1) }
 cmds[cmd]().then(r => { if (cmd !== 'start') process.exit(cmd === 'demo' && r === false ? 1 : 0) }, e => { console.error(c.red(`error: ${e.message}`)); process.exit(1) })

@@ -50,3 +50,35 @@ export function lookupApiKey(db: DB, key: string): ApiKeyRow | undefined {
   // Keys are 192-bit random, so a plain sha256 is enough (no password-style stretching needed).
   return db.prepare('SELECT id, customer_address FROM api_keys WHERE key_hash = ? AND revoked = 0').get(sha256Hex(key)) as ApiKeyRow | undefined
 }
+
+// ---- gamma: dollar-valued credits customers spend at this service on chain ----
+/** Account id for a gamma-paying customer: the hotkey that spends and signs requests. */
+export const gammaAccount = (hotkey: string): string => `gamma:${hotkey}`
+export const isGammaAccount = (account: string): boolean => account.startsWith('gamma:')
+
+/**
+ * Credit what a hotkey's on-chain GammaSpent total at this service grew by since the last read
+ * (docs/guides/services.mdx "Accepting gamma"). If the subnet was dissolved and re-registered
+ * (RegisteredSubnetCounter grew), totals restart from zero. `id` makes a repeated read of the same
+ * block a no-op. Returns the gamma units credited.
+ */
+export function creditGammaTotal(db: DB, r: { id: string; hotkey: string; total: number; counter: number; block: number }): number {
+  return tx(db, () => {
+    const prev = db.prepare('SELECT total, counter FROM gamma_totals WHERE hotkey = ?').get(r.hotkey) as { total: number; counter: number } | undefined
+    const base = prev && prev.counter === r.counter ? prev.total : 0
+    const delta = r.total - base
+    if (delta <= 0) return 0
+    const ins = db.prepare('INSERT OR IGNORE INTO deposits (id, from_address, amount_rao, block_number, credited_at) VALUES (?, ?, ?, ?, ?)').run(r.id, gammaAccount(r.hotkey), delta, r.block, new Date().toISOString())
+    if (ins.changes === 0) return 0
+    db.prepare('INSERT INTO accounts (customer_address, credit_rao) VALUES (?, ?) ON CONFLICT(customer_address) DO UPDATE SET credit_rao = credit_rao + excluded.credit_rao').run(gammaAccount(r.hotkey), delta)
+    db.prepare('INSERT INTO gamma_totals (hotkey, total, counter) VALUES (?, ?, ?) ON CONFLICT(hotkey) DO UPDATE SET total = excluded.total, counter = excluded.counter').run(r.hotkey, r.total, r.counter)
+    return delta
+  })
+}
+
+/** Balance in the shape the services standard asks the `balance` url to return. */
+export function gammaBalanceDoc(db: DB, hotkey: string): { hotkey: string; credited_usd: string; used_usd: string; remaining_usd: string } {
+  const b = balance(db, gammaAccount(hotkey))
+  const usd = (units: number) => (units / 1e9).toFixed(9).replace(/0+$/, '').replace(/\.$/, '.00')
+  return { hotkey, credited_usd: usd(b.credit_rao + b.spent_rao), used_usd: usd(b.spent_rao), remaining_usd: usd(b.credit_rao) }
+}
