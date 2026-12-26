@@ -114,7 +114,7 @@ function AnswerColumn({ a, reference }: { a: LiveAnswer; reference: Invoice | nu
         {a.pass ? <Check /> : <Cross />}
         <span>{a.pass ? (a.chosen ? 'Passed · returned to the customer' : 'Passed') : 'Rejected by the owner’s check'}</span>
       </div>
-      {!a.pass && <p className="verdict-reason">{a.reason}</p>}
+      <p className="verdict-reason">{a.pass ? '' : a.reason}</p>
       {inv ? (
         <>
           <dl className="fields">
@@ -135,7 +135,7 @@ function AnswerColumn({ a, reference }: { a: LiveAnswer; reference: Invoice | nu
             <div className="sum-row total"><span />Total {inv.currency ?? ''}<span className="amt">{money(inv.total)}</span></div>
           </div>
         </>
-      ) : <p className="muted">Answer body no longer kept (the audit window has passed). The signed receipt remains.</p>}
+      ) : <p className="muted span-body">Answer body no longer kept (the audit window has passed). The signed receipt remains.</p>}
       <div className="run-meta">{a.status === 'ok' ? `${a.latencyMs} ms · score ${a.score.toFixed(2)}` : a.status} · signed {a.signature}</div>
     </div>
   )
@@ -165,7 +165,7 @@ function LiveRun({ live }: { live: Live | null }) {
         <div className="run-grid">
           <div className="run-col">
             <div className="eyebrow">Request in</div>
-            {live.text ? <pre className="invoice">{lines.join('\n')}</pre> : <p className="muted">Request body no longer kept (the audit window has passed).</p>}
+            {live.text ? <pre className="invoice">{lines.join('\n')}</pre> : <p className="muted invoice">Request body no longer kept (the audit window has passed).</p>}
             <div className="run-meta">Sent to {live.answers.length} miners, each signed with btauth/1</div>
           </div>
           {ordered.map(a => <AnswerColumn key={a.uid} a={a} reference={chosen?.answer ?? null} />)}
@@ -192,7 +192,7 @@ function LiveRun({ live }: { live: Live | null }) {
                     )
                   })}
                 </div>
-                <div className="foot-note">Set at block {int.format(w.setAt ?? 0)}, {after} s after this request, from verified receipts only</div>
+                <div className="foot-note">Set at block {int.format(w.setAt ?? 0)}, after this request, from verified receipts only</div>
                 {w.incentive.some(x => x.share > 0) && <div className="foot-note">Incentive this epoch: {w.incentive.map(x => `UID ${x.uid} ${pct(x.share)}`).join(' · ')}</div>}
               </>
             ) : (
@@ -238,12 +238,12 @@ function Miners({ miners }: { miners: Miner[] }) {
           <table className="table">
             <thead>
               <tr>
-                <th>Miner</th>
+                <th className="col-miner">Miner</th>
                 <th className="num hide-sm">Calls</th>
                 <th className="num">Pass rate</th>
                 <th className="num hide-sm">Score</th>
                 <th className="num hide-sm">Latency</th>
-                <th className="num">Weight</th>
+                <th className="num weight">Weight</th>
                 <th className="num hide-sm">Incentive</th>
               </tr>
             </thead>
@@ -258,7 +258,7 @@ function Miners({ miners }: { miners: Miner[] }) {
                   <td className="num">{m.calls ? pct(m.passes / m.calls) : '—'}</td>
                   <td className="num hide-sm">{m.score == null ? '—' : m.score.toFixed(2)}</td>
                   <td className="num hide-sm">{m.latencyMs == null ? '—' : `${int.format(m.latencyMs)} ms`}</td>
-                  <td className="num">
+                  <td className="num weight">
                     <div className="meter">
                       <div className="track" aria-hidden="true"><div className="fill" style={{ width: `${Math.round((m.weight ?? 0) * 100)}%` }} /></div>
                       <span className="meter-value">{pct(m.weight)}</span>
