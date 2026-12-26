@@ -19,6 +19,16 @@ export interface FluxConfig {
   validator: { intervalSec: number; sampleRate: number; crossCheckTolerance: number }
   /** LOCAL ONLY: the simulated TAO/USD price the dev oracle feeds, in US dollars. */
   localTaoUsd: number
+  /** LOCAL ONLY: keep commit-reveal ON (needs live drand) and run tempo 100, like testnet's 99. */
+  localCommitReveal: boolean
+  /**
+   * Who runs Flux on the subnet. 'owner': the subnet owner (service hotkey = owner hotkey).
+   * 'validator': a validator's service on a subnet someone else owns (service hotkey = validator
+   * hotkey, which needs a validator permit and a published service there).
+   */
+  service: { role: 'owner' | 'validator' }
+  /** Route only to these miner hotkeys (needed on a shared subnet whose other miners run something else). Empty = every served axon. */
+  minerAllowlist: string[]
 }
 
 export const fluxHome = (): string => resolve(process.env.FLUX_HOME ?? '.flux')
@@ -44,6 +54,9 @@ export function defaultConfig(): FluxConfig {
     miners: { axonIp: '127.0.0.2', goodPort: 8091, badPort: 8092 },
     validator: { intervalSec: 5, sampleRate: 0.5, crossCheckTolerance: 0.5 },
     localTaoUsd: 400,
+    localCommitReveal: false,
+    service: { role: 'owner' },
+    minerAllowlist: [],
   }
 }
 
@@ -51,7 +64,7 @@ export function loadConfig(): FluxConfig {
   if (!existsSync(configPath())) throw new Error(`no config at ${configPath()}; run \`npm run flux -- init\` first`)
   const file = JSON.parse(readFileSync(configPath(), 'utf8'))
   const d = defaultConfig()
-  const cfg = { ...d, ...file, keys: { ...d.keys, ...file.keys }, gateway: { ...d.gateway, ...file.gateway }, validator: { ...d.validator, ...file.validator } } as FluxConfig
+  const cfg = { ...d, ...file, keys: { ...d.keys, ...file.keys }, gateway: { ...d.gateway, ...file.gateway }, validator: { ...d.validator, ...file.validator }, service: { ...d.service, ...file.service } } as FluxConfig
   for (const role of Object.keys(cfg.keys) as (keyof FluxConfig['keys'])[]) {
     const env = process.env[`FLUX_KEY_${role.replace(/[A-Z]/g, c => '_' + c).toUpperCase()}`]
     if (env) cfg.keys[role] = env
@@ -61,6 +74,9 @@ export function loadConfig(): FluxConfig {
   }
   return cfg
 }
+
+/** The hotkey the gateway signs receipts and btauth requests with, and publishes its service under. */
+export const serviceKeyUri = (cfg: FluxConfig): string => (cfg.service.role === 'validator' ? cfg.keys.validatorHot : cfg.keys.ownerHot)
 
 export function saveConfig(cfg: FluxConfig): void {
   mkdirSync(fluxHome(), { recursive: true })

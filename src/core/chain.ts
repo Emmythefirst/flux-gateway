@@ -87,3 +87,21 @@ export async function chainId(api: ApiPromise): Promise<string> {
     await new Promise(r => setTimeout(r, 250))
   }
 }
+
+/**
+ * Which hotkey's receipts to trust, decided from the CHAIN, never from the gateway:
+ *  - the subnet owner hotkey (Flux run by the owner), or
+ *  - a hotkey that holds a validator permit on the subnet AND has published a service there
+ *    (Flux run as a validator's service on a subnet someone else owns).
+ */
+export async function trustedServiceHotkey(api: ApiPromise, netuid: number, claimed: string): Promise<{ ok: boolean; role?: 'owner' | 'validator'; why?: string }> {
+  const q = st(api)
+  if ((await ownerHotkey(api, netuid)) === claimed) return { ok: true, role: 'owner' }
+  const uid = await q.uids(netuid, claimed)
+  if (uid.isNone) return { ok: false, why: 'not registered on the subnet' }
+  const permit = !!((await q.validatorPermit(netuid)).toJSON() as boolean[])[Number(uid.unwrap().toString())]
+  if (!permit) return { ok: false, why: 'no validator permit' }
+  const svc: any = (await q.services(netuid, claimed)).toHuman()
+  if (!svc?.url) return { ok: false, why: 'no published service' }
+  return { ok: true, role: 'validator' }
+}

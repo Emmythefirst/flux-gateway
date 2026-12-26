@@ -8,9 +8,9 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { loadConfig, fluxHome } from '../core/config.ts'
+import { loadConfig, fluxHome, serviceKeyUri } from '../core/config.ts'
 import { cryptoReady, keyFromUri, sha256Hex, verifySr25519, randomId, canonicalJson } from '../core/crypto.ts'
-import { connect, metagraph, ownerHotkey, send, st, stx, bestBlock, chainId, type Neuron } from '../core/chain.ts'
+import { connect, metagraph, ownerHotkey, send, st, stx, bestBlock, chainId, trustedServiceHotkey, type Neuron } from '../core/chain.ts'
 import { sign as btSign } from '../core/btauth.ts'
 import { verifyReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt } from '../core/receipts.ts'
 import { weightsFromReceipts, crossCheck, type ScoreTally } from '../core/weights.ts'
@@ -37,6 +37,7 @@ const published: Pick<Receipt, 'request_id' | 'miner_hotkey' | 'request_sha256'>
 const minerLogs = new Map<string, { entries: MinerLogEntry[]; cursor: number }>()
 const WITHHOLD_GRACE_MS = 15_000
 const withholdingTracker = new WithholdingTracker()
+const myHiddenIds = new Set<string>() // our own hidden-test requests, never counted as gateway calls
 
 async function pullMinerLog(m: Neuron): Promise<boolean> {
   const ml = minerLogs.get(m.hotkey) ?? { entries: [], cursor: 0 }
@@ -66,7 +67,7 @@ async function auditOne(r: Receipt, ours: Receipt[]): Promise<'agree' | 'disagre
     if (typeof body !== 'string' || sha256Hex(body) !== rec.response_sha256) return 'disagree'
     let answer: unknown
     try { answer = JSON.parse(body) } catch { answer = undefined }
-    const mine = answer === undefined ? { pass: false, score: 0 } : invoiceChecker.check(request, answer as any)
+    const mine = answer === undefined ? { pass: false, score: 0 } : await invoiceChecker.check(request, answer as any) // checkers may be async
     if (mine.pass !== rec.pass || Math.abs(mine.score - rec.score) > 1e-6) return 'disagree'
   }
   return 'agree'
@@ -75,6 +76,7 @@ async function auditOne(r: Receipt, ours: Receipt[]): Promise<'agree' | 'disagre
 async function hiddenTest(m: Neuron): Promise<{ score: number; reason: string }> {
   const { request, truth } = generateInvoice(Math.floor(Math.random() * 2 ** 31))
   const requestId = randomId('hid')
+  myHiddenIds.add(requestId)
   const body = Buffer.from(JSON.stringify({ request_id: requestId, text: request.text }))
   try {
     const res = await fetch(`http://${m.axon!.ip}:${m.axon!.port}/extract`, { method: 'POST', body, headers: { ...btSign(me, { method: 'POST', target: '/extract', body, receiver: m.hotkey }), 'content-type': 'application/json' }, signal: AbortSignal.timeout(cfg.gateway.minerTimeoutMs) })
@@ -82,7 +84,7 @@ async function hiddenTest(m: Neuron): Promise<{ score: number; reason: string }>
     if (!res.ok) return { score: 0, reason: `HTTP ${res.status} ${raw.toString('utf8').slice(0, 120)}` }
     if (!verifySr25519(minerResponseMessage(requestId, sha256Hex(raw), me.address), res.headers.get(MINER_SIGNATURE_HEADER) ?? '', m.hotkey)) return { score: 0, reason: 'response not signed by miner' }
     const answer = JSON.parse(raw.toString('utf8'))
-    const c = invoiceChecker.check(request, answer)
+    const c = await invoiceChecker.check(request, answer) // checkers may be async
     // ground truth is known here, so a consistent but wrong answer also scores below 1
     if (c.pass && canonicalJson(answer) === canonicalJson(truth)) return { score: 1, reason: 'matches ground truth' }
     return c.pass ? { score: 0.5, reason: 'passes checks but differs from ground truth' } : { score: 0, reason: c.reason }
@@ -90,14 +92,19 @@ async function hiddenTest(m: Neuron): Promise<{ score: number; reason: string }>
 }
 
 async function tick() {
-  const [owner, neurons] = await Promise.all([ownerHotkey(api, netuid), metagraph(api, netuid)])
+  const [subnetOwner, neurons] = await Promise.all([ownerHotkey(api, netuid), metagraph(api, netuid)])
+  // Trust the receipts' signer only if the CHAIN says it may run a service here: the owner hotkey,
+  // or a validator-permit hotkey with a published service (Flux as a validator's service).
+  const owner = keyFromUri(serviceKeyUri(cfg)).address
+  const trust = await trustedServiceHotkey(api, netuid, owner)
+  if (!trust.ok) log(`service hotkey ${owner.slice(0, 8)}… is not trusted on chain (${trust.why}); its receipts are rejected`)
   // 1. pull and verify receipts
   const res = await fetch(`${gatewayUrl}/v1/receipts?after=${cursor}`).catch(() => null)
   if (res?.ok) {
     const { receipts, next } = (await res.json()) as { receipts: Receipt[]; next: number }
     cursor = next
     for (const r of receipts) {
-      const v = verifyReceipt(r, owner, thisChain)
+      const v = trust.ok ? verifyReceipt(r, owner, thisChain) : { ok: false, why: `service hotkey not trusted on chain: ${trust.why}` }
       if (!v.ok || r.netuid !== netuid) { rejectedReceipts++; log(`rejected receipt ${r.request_id}: ${v.why ?? 'wrong netuid'}`); continue }
       window.push(r)
       published.push({ request_id: r.request_id, miner_hotkey: r.miner_hotkey, request_sha256: r.request_sha256 })
@@ -116,7 +123,8 @@ async function tick() {
     log(`audit ${id}: ${verdict}`)
   }
   // 3. hidden tests, one per miner per tick
-  const miners = neurons.filter(n => n.axon && n.hotkey !== owner)
+  const allowMiners = new Set(cfg.minerAllowlist)
+  const miners = neurons.filter(n => n.axon && n.hotkey !== owner && n.hotkey !== subnetOwner && n.hotkey !== me.address && (allowMiners.size === 0 || allowMiners.has(n.hotkey)))
   for (const m of miners) {
     const h = await hiddenTest(m)
     const t = hidden.get(m.hotkey) ?? { sum: 0, n: 0 }
@@ -125,7 +133,7 @@ async function tick() {
   }
   // 4. weights from verified receipts ONLY; audits and hidden tests are gates on trusting them
   const uidOf = new Map(neurons.map(n => [n.hotkey, n.uid]))
-  const { uids, weights, means: receiptMeans } = weightsFromReceipts(window, uidOf, new Set([owner]))
+  const { uids, weights, means: receiptMeans } = weightsFromReceipts(window, uidOf, new Set([owner, subnetOwner, me.address]))
   const mismatches = crossCheck(receiptMeans, hidden, cfg.validator.crossCheckTolerance ?? 0.5)
   // withholding check: calls each miner proves the gateway made vs receipts the gateway published
   // A gap first triggers re-fetches of those receipts by id (with backoff). Only gaps that survive
@@ -135,7 +143,7 @@ async function tick() {
   const gaps: (GapReport & { uid: number | undefined; retriedFound: number; stillMissing: string[] })[] = []
   for (const m of miners) {
     if (!(await pullMinerLog(m))) continue
-    const g = findGaps(minerLogs.get(m.hotkey)!.entries, published, m.hotkey, owner, Date.now(), WITHHOLD_GRACE_MS)
+    const g = findGaps(minerLogs.get(m.hotkey)!.entries, published, m.hotkey, owner, Date.now(), WITHHOLD_GRACE_MS, myHiddenIds)
     let stillMissing = g.missing, retriedFound = 0
     if (g.missing.length) {
       const expectedSha = new Map(minerLogs.get(m.hotkey)!.entries.map(e => [e.request_id, e.request_sha256]))

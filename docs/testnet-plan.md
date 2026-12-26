@@ -102,7 +102,42 @@ If they offer a subnet we don't own: the services standard also lets a **validat
 permit publish a service. Flux would then sign receipts with that validator hotkey, so the
 receipt check would need to trust it instead of the owner hotkey (a small configuration change).
 
-## 2. What must be built first
+## 2. Preferred: run on a Track 1 team's subnet (no subnet registration)
+
+Flux can run as a **validator's service** on a subnet someone else owns. The services standard
+lets any hotkey with a validator permit publish a service. Nothing here needs owner rights or
+sudo, and it avoids the subnet-registration race. `npm run flux -- demo --hosted` runs exactly
+this on the local chain: a separate "host team" owns the subnet and runs its own miner, and Flux
+joins as a validator.
+
+What the host team needs to agree to: we register one validator and two miners on their subnet,
+our validator sets weights (only on our two miners), and, if they want customers to pay in gamma,
+they turn on `gamma_enabled` for their subnet (owner hyperparameter).
+
+```bash
+# 1. keys: one btcli wallet per role, standard sr25519 (validator, good miner, bad miner)
+.venv/bin/btcli wallet create -w flux-validator -H default --type standard --crypto-type sr25519
+.venv/bin/btcli wallet create -w flux-miner-good -H default --type standard --crypto-type sr25519
+.venv/bin/btcli wallet create -w flux-miner-bad  -H default --type standard --crypto-type sr25519
+# 2. fund the three coldkeys with test TAO (see the cost table above; registration burns vary)
+# 3. put the mnemonics in .env.testnet (gitignored), chmod 600, then load them:
+#    FLUX_KEY_VALIDATOR_COLD, FLUX_KEY_VALIDATOR_HOT, FLUX_KEY_MINER_GOOD_COLD, FLUX_KEY_MINER_GOOD_HOT,
+#    FLUX_KEY_MINER_BAD_COLD, FLUX_KEY_MINER_BAD_HOT
+set -a; . ./.env.testnet; set +a
+# 4. a public https url for the gateway (testnet clients only call https on public hosts); free:
+cloudflared tunnel --url http://localhost:8080        # prints https://<random>.trycloudflare.com
+# 5. configure, join, run
+export FLUX_HOME=.flux/testnet
+npm run flux -- init --network test --netuid <their netuid> --public-url https://<random>.trycloudflare.com
+npm run flux -- setup --stake 2     # register, serve axons, stake for a permit, publish the service
+npm run flux -- start               # miners, gateway, validator (commit-reveal handled automatically)
+```
+
+`flux setup` funds nothing. If a coldkey is short, it lists each address with the amount it
+needs at the subnet's current burn price. The miner axons are registered as `127.0.0.2`, so only
+our own validator can reach them, and that limitation is stated wherever this run is shown.
+
+## 3. What must be built first (if we own the subnet instead)
 
 | Piece | Why |
 |---|---|
@@ -116,7 +151,7 @@ Miner axons: the gateway, miners and validator all run on this one machine, so t
 `127.0.0.2`. The chain allows that and it is reachable locally. That is a known limitation of this
 run (other validators couldn't reach these miners), and it will be labelled that way.
 
-## 3. The run (about 1.5–2 hours, mostly waiting on chain timing)
+## 4. The run (about 1.5–2 hours, mostly waiting on chain timing)
 
 | Time | Step |
 |---|---|
@@ -134,7 +169,7 @@ Pass criteria are the same as `flux demo`, plus three more:
 - plain `set_weights` is refused while commit-reveal is on
 - the revealed weights equal the weights computed from the receipts
 
-## 4. Risks
+## 5. Risks
 
 - Losing the race for a subnet slot (one every 720 blocks network-wide). Submit as the limit
   ends. If we lose, wait 2.4 hours, or use a subnet from the organisers.

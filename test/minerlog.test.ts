@@ -153,3 +153,12 @@ test('tracker: one miner\'s clean check does not clear another miner\'s strike',
   t.observe(5, 'miner-a', ['req_1'])
   assert.deepEqual(t.verdict(5).persistent, ['req_1'])
 })
+
+test('the verifier\'s own hidden tests are excluded even when it shares the gateway\'s hotkey', () => {
+  const shared = '//TestValidatorService'
+  const hidden = entry(shared, M, 'hid_1'), paid = entry(shared, M, 'req_1')
+  const r = findGaps([hidden, paid], [receiptFor(paid)], keyFromUri(M).address, keyFromUri(shared).address, NOW, 15_000, new Set(['hid_1']))
+  assert.deepEqual({ count: r.minerCount, missing: r.missing }, { count: 1, missing: [] })
+  const without = findGaps([hidden, paid], [receiptFor(paid)], keyFromUri(M).address, keyFromUri(shared).address, NOW, 15_000)
+  assert.deepEqual(without.missing, ['hid_1'])
+})

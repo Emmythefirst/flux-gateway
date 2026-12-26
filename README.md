@@ -1,5 +1,7 @@
 # Flux
 
+[![ci](https://github.com/Emmythefirst/flux-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Emmythefirst/flux-gateway/actions/workflows/ci.yml)
+
 A gateway for Bittensor subnet owners. Sell your subnet's output to customers, check every
 miner answer before it is returned, keep a signed receipt for every miner call, and let
 validators reward miners from those receipts.
@@ -27,6 +29,8 @@ npm run flux -- demo      # ONE command: fresh local chain, subnet, 2 miners, ga
                           # then all five loop steps with PASS/FAIL for each (about 2 minutes)
 npm run flux -- demo --gamma   # the same loop, paid with gamma by a customer using the official btcli
                                # (needs `npm run py:setup` once, for btcli)
+npm run flux -- demo --commit-reveal   # any demo with commit-reveal ON (needs live drand; CI runs this)
+npm run flux -- demo --hosted          # Flux as a VALIDATOR'S service on a subnet another team owns
 npm test                  # unit tests (run `npm run py:setup` first for the Python interop tests)
 npm run flux -- start     # or: keep the whole stack running for your own requests
 ```

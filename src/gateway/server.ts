@@ -12,7 +12,7 @@
 //   GET  /v1/gamma/balance?hotkey=<ss58>   balance in the standard's shape
 //   POST /v1/keys        btauth-signed by a hotkey: an API key paid from that hotkey's gamma
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { loadConfig, dbPath } from '../core/config.ts'
+import { loadConfig, dbPath, serviceKeyUri } from '../core/config.ts'
 import { cryptoReady, keyFromUri, randomId, sha256Hex, verifySr25519 } from '../core/crypto.ts'
 import { connect, metagraph, raoToTao, chainId, type Neuron } from '../core/chain.ts'
 import { openDb, kvGet, kvSet } from '../core/db.ts'
@@ -29,7 +29,9 @@ if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
 const netuid = cfg.netuid
 const checker: Checker<any, any> = invoiceChecker // the owner's plugin
 await cryptoReady()
-const gateway = keyFromUri(cfg.keys.ownerHot) // the subnet owner hotkey: verifiers read it from chain (SubnetOwnerHotkey)
+// The service hotkey: the subnet owner's (role 'owner'), or a validator's (role 'validator', for a
+// subnet someone else owns). Verifiers check it on chain: owner hotkey, or permit + published service.
+const gateway = keyFromUri(serviceKeyUri(cfg))
 const billing = keyFromUri(cfg.keys.billing)
 const db = openDb(dbPath())
 const api = await connect(cfg.ws)
@@ -50,7 +52,9 @@ let neurons: Neuron[] = []
 const refresh = async () => { neurons = await metagraph(api, netuid) }
 await refresh()
 setInterval(() => refresh().catch(e => console.error('metagraph refresh failed', e.message)), 15_000).unref()
-const miners = () => neurons.filter(n => n.axon && n.hotkey !== gateway.address)
+const minerAllow = new Set(cfg.minerAllowlist)
+// on a shared subnet, route only to our miners: the host's own miners run a different task
+const miners = () => neurons.filter(n => n.axon && n.hotkey !== gateway.address && (minerAllow.size === 0 || minerAllow.has(n.hotkey)))
 
 // ---- payments: test-TAO deposits and gamma spent at this service, from finalized blocks ----
 await watchPayments(api, db, { billingAddress: billing.address, serviceHotkey: gateway.address, netuid }, (kind, who, amt) =>
@@ -163,7 +167,8 @@ createServer(async (req, res) => {
       return send(res, 200, { receipts: rows.map(r => JSON.parse(r.json)), next: rows.at(-1)?.seq ?? after })
     }
     if (req.method === 'GET' && url.pathname.startsWith('/v1/audit/')) {
-      const permitted = new Set(neurons.filter(n => n.permit && n.hotkey !== gateway.address).map(n => n.hotkey))
+      // permitted validators (in 'validator' role this includes our own hotkey: the operator audits itself)
+      const permitted = new Set(neurons.filter(n => n.permit).map(n => n.hotkey))
       let who: string
       try { who = btVerify(req.headers, new Uint8Array(), { method: 'GET', target: req.url!, self: gateway.address, trustedScheme: hk => (permitted.has(hk) ? 'sr25519' : undefined), nonceStore: auditNonces }) }
       catch (e) { return send(res, e instanceof AuthError ? 401 : 400, { error: (e as Error).message }) }

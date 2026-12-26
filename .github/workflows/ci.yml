@@ -1,0 +1,66 @@
+name: ci
+
+# Unit tests, then the full five-step loop on a FRESH local subtensor chain with commit-reveal ON:
+# the validator's weights are timelock-encrypted and the chain reveals them itself once the drand
+# round arrives. GitHub's runners have fast internet, which the local node needs to fetch drand.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: astral-sh/setup-uv@v6
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run py:setup
+      - run: npm test
+
+  demo:
+    name: demo (${{ matrix.payment }}, ${{ matrix.host }}, commit-reveal on)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        payment: [tao, gamma]
+        # owner: Flux run by the subnet owner. validator-service: Flux joins a subnet owned by a
+        # separate host team (stand-in for a Track 1 team) as a validator's service.
+        host: [owner, validator-service]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: astral-sh/setup-uv@v6
+      - run: npm ci
+      - run: npm run py:setup
+      - name: Pull the local chain image
+        run: docker pull ghcr.io/raofoundation/subtensor-localnet:devnet
+      - name: flux demo --commit-reveal ${{ matrix.payment == 'gamma' && '--gamma' || '' }} ${{ matrix.host == 'validator-service' && '--hosted' || '' }}
+        run: npm run flux -- demo --commit-reveal ${{ matrix.payment == 'gamma' && '--gamma' || '' }} ${{ matrix.host == 'validator-service' && '--hosted' || '' }}
+      - name: Drand diagnostics
+        if: always()
+        run: |
+          echo "drand lines from the chain log (fetch failures show up here):"
+          docker logs flux_local_chain 2>&1 | grep -i drand | tail -n 40 || true
+      - name: Keep the service logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-logs-${{ matrix.payment }}-${{ matrix.host }}
+          path: .flux/demo/logs/
+          if-no-files-found: warn

@@ -33,11 +33,11 @@ export async function bootstrapLocal(api: Api, cfg: FluxConfig, log: (s: string)
     { name: 'good miner', cold: keyFromUri(k.minerGoodCold), hot: keyFromUri(k.minerGoodHot), port: cfg.miners.goodPort },
     { name: 'bad miner', cold: keyFromUri(k.minerBadCold), hot: keyFromUri(k.minerBadHot), port: cfg.miners.badPort },
   ]
-  const free = async (a: string) => BigInt((await api.query.system.account(a)).data.free.toString())
+  const free = async (a: string) => BigInt(((await api.query.system.account(a)) as any).data.free.toString())
 
   // fund everyone from Alice (only those below target)
   const targets: [string, bigint][] = [[owner.cold.address, 3000n], [roles[0].cold.address, 2000n], [roles[1].cold.address, 100n], [roles[2].cold.address, 100n], [keyFromUri(k.customer).address, 50n], [owner.hot.address, 1n], ...roles.map(r => [r.hot.address, 1n] as [string, bigint])]
-  const need = []
+  const need: any[] = []
   for (const [a, amt] of targets) if ((await free(a)) < (amt * TAO) / 2n) need.push(api.tx.balances.transferKeepAlive(a, amt * TAO))
   if (need.length) { await send(api, api.tx.utility.batchAll(need), alice, 'fund'); log(`funded ${need.length} accounts from //Alice`) }
 
@@ -76,7 +76,14 @@ export async function bootstrapLocal(api: Api, cfg: FluxConfig, log: (s: string)
   // LOCAL ONLY: the freeze window equals the localnet tempo, so owner hyperparameter changes are
   // always frozen. Root (//Alice, sudo on localnet) sets it to 0. Then the OWNER turns commit-reveal off.
   if (Number((await q.adminFreezeWindow()).toString()) >= Number((await q.tempo(netuid)).toString())) await send(api, api.tx.sudo.sudo(api.tx.adminUtils.sudoSetAdminFreezeWindow(0)), alice, 'freeze window')
-  if ((await q.commitRevealWeightsEnabled(netuid)).isTrue) {
+  if (cfg.localCommitReveal) {
+    // Commit-reveal ON. The chain reveals a commit only during ONE epoch, if the drand pulse for its
+    // round is stored by then. Tempo 10 at 0.25 s blocks leaves a 2.5 s window, too tight for drand
+    // fetch latency, so root sets tempo 100 (25 s window), close to testnet's 99.
+    if ((await q.commitRevealWeightsEnabled(netuid)).isFalse) await send(api, api.tx.adminUtils.sudoSetCommitRevealWeightsEnabled(netuid, true), owner.cold, 'commit-reveal on')
+    if (Number((await q.tempo(netuid)).toString()) !== 100) await send(api, api.tx.sudo.sudo(api.tx.adminUtils.sudoSetTempo(netuid, 100)), alice, 'tempo 100')
+    log(`commit-reveal ON (reveal period ${(await q.revealPeriodEpochs(netuid)).toString()} epoch), tempo 100 (root, localnet)`)
+  } else if ((await q.commitRevealWeightsEnabled(netuid)).isTrue) {
     await send(api, api.tx.adminUtils.sudoSetCommitRevealWeightsEnabled(netuid, false), owner.cold, 'commit-reveal off')
     log('commit-reveal turned off for the local demo (owner hyperparameter)')
   }

@@ -43,12 +43,14 @@ export interface GapReport {
  * Compare one miner's log with the gateway's receipts. Entries younger than `graceMs` are skipped,
  * because the gateway signs receipts only after every miner has answered.
  */
-export function findGaps(entries: MinerLogEntry[], receipts: Iterable<Pick<Receipt, 'request_id' | 'miner_hotkey' | 'request_sha256'>>, minerHotkey: string, gatewayHotkey: string, now: number, graceMs: number): GapReport {
+export function findGaps(entries: MinerLogEntry[], receipts: Iterable<Pick<Receipt, 'request_id' | 'miner_hotkey' | 'request_sha256'>>, minerHotkey: string, gatewayHotkey: string, now: number, graceMs: number, exclude: Set<string> = new Set()): GapReport {
   const have = new Map<string, string>()
   for (const r of receipts) if (r.miner_hotkey === minerHotkey) have.set(r.request_id, r.request_sha256)
   const report: GapReport = { miner: minerHotkey, minerCount: 0, gatewayCount: 0, missing: [], forged: 0 }
   for (const e of entries) {
-    if (e.caller !== gatewayHotkey || e.miner !== minerHotkey || now - e.at < graceMs) continue
+    // `exclude`: requests the verifier sent itself (hidden tests). When Flux runs as a validator's
+    // service, the validator and the gateway share one hotkey, so its hidden tests look like gateway calls.
+    if (e.caller !== gatewayHotkey || e.miner !== minerHotkey || now - e.at < graceMs || exclude.has(e.request_id)) continue
     if (!verifyLogEntry(e)) { report.forged++; continue }
     report.minerCount++
     if (have.get(e.request_id) === e.request_sha256) report.gatewayCount++
