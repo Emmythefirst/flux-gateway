@@ -1,7 +1,9 @@
 # Flux: 90-second demo script
 
 Total running time: about 90 seconds. Recorded in a terminal against a local subtensor chain.
-Commit-reveal is off on the local chain (see [real-vs-simulated](real-vs-simulated.md)).
+Record with `npm run flux -- demo --commit-reveal` (commit-reveal on, as in CI) when the connection
+is fast enough for drand. Otherwise use plain `flux demo`, which runs with commit-reveal off (see
+[real-vs-simulated](real-vs-simulated.md)).
 
 ## 0:00–0:15 Problem
 **Say:** "A subnet owner wants to sell their subnet's output to customers. Today they can put an
@@ -15,7 +17,7 @@ but still reports the original total.
 miners are rewarded the same."
 
 ## 0:30–0:60 Action
-**Run:** `npm run flux -- demo`
+**Run:** `npm run flux -- demo --commit-reveal`
 **Show, in order:**
 1. The customer deposits 1 test TAO on chain, and the gateway credits it after finality.
 2. The customer sends one invoice with an API key.
