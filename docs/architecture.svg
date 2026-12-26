@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 650" width="1200" height="650" role="img" aria-labelledby="t d">
+  <title id="t">Flux architecture</title>
+  <desc id="d">A customer calls the Flux gateway, which sends the request to every miner, checks each answer with the subnet owner's checker, returns the best passing answer and charges only for it, and signs a receipt for every miner call. A validator verifies the receipts against the chain, re-checks a sample, sends hidden tests and compares miners' own logs, then sets weights on the Subtensor chain from verified receipts only.</desc>
+  <style>
+    .bg { fill: #f5f5f7; }
+    .card { fill: #ffffff; stroke: rgba(0,0,0,0.08); }
+    .inset { fill: rgba(0,0,0,0.04); }
+    .band { fill: #ffffff; stroke: rgba(0,0,0,0.08); }
+    .h { font: 600 17px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif; fill: #1d1d1f; letter-spacing: -0.02em; }
+    .t { font: 400 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif; fill: #6e6e73; }
+    .s { font: 500 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif; fill: #1d1d1f; }
+    .l { font: 400 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif; fill: #6e6e73; }
+    .line { stroke: #86868b; stroke-width: 1.5; fill: none; }
+    .key { stroke: #257de0; stroke-width: 2; fill: none; }
+    .badge { fill: #257de0; }
+    .bn { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; fill: #ffffff; }
+    .good { fill: #0aac23; } .bad { fill: #dc3c3d; }
+    .arrow { fill: #86868b; } .arrowkey { fill: #257de0; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #000000; }
+      .card, .band { fill: #1c1c1e; stroke: rgba(255,255,255,0.1); }
+      .inset { fill: rgba(255,255,255,0.06); }
+      .h, .s { fill: #f5f5f7; }
+      .t, .l { fill: #98989d; }
+      .line { stroke: #7c7c80; } .arrow { fill: #7c7c80; }
+      .key { stroke: #338ced; } .badge, .arrowkey { fill: #338ced; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="arrow"/></marker>
+    <marker id="ak" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="arrowkey"/></marker>
+  </defs>
+
+  <rect class="bg" width="1200" height="650" rx="20"/>
+
+  <!-- Customer -->
+  <rect class="card" x="40" y="40" width="220" height="170" rx="14"/>
+  <text class="h" x="60" y="72">Customer</text>
+  <text class="t" x="60" y="100">API key, paid with test TAO</text>
+  <text class="t" x="60" y="120">or a hotkey signature, paid</text>
+  <text class="t" x="60" y="140">with gamma (official btcli)</text>
+
+  <!-- Gateway -->
+  <rect class="card" x="380" y="40" width="440" height="250" rx="14"/>
+  <text class="h" x="400" y="72">Flux gateway</text>
+  <text class="t" x="400" y="100">Hashed API keys · rate limits · idempotent requests</text>
+  <text class="t" x="400" y="122">Routes to miners found from their on-chain axons</text>
+  <rect class="inset" x="396" y="136" width="408" height="30" rx="8"/>
+  <circle class="badge" cx="414" cy="151" r="9"/><text class="bn" x="414" y="155" text-anchor="middle">3</text>
+  <text class="s" x="432" y="156">Owner's check: check(request, response)</text>
+  <text class="t" x="400" y="190">Reserves credit; charges only when an answer passes</text>
+  <text class="t" x="400" y="212">Signs a receipt for every miner call (hashes only)</text>
+  <text class="t" x="400" y="234">Publishes a services document for btcli and gamma</text>
+  <text class="t" x="400" y="256">Dashboard at /</text>
+
+  <!-- Miners -->
+  <rect class="card" x="940" y="40" width="220" height="250" rx="14"/>
+  <text class="h" x="960" y="72">Miners</text>
+  <rect class="inset" x="956" y="88" width="188" height="34" rx="8"/>
+  <circle class="good" cx="975" cy="105" r="7"/><path d="M971.6 105.3l2.2 2.2 3.8-4.2" stroke="#fff" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <text class="s" x="990" y="110">UID 2 · correct</text>
+  <rect class="inset" x="956" y="130" width="188" height="34" rx="8"/>
+  <circle class="bad" cx="975" cy="147" r="7"/><path d="M972.5 144.5l5 5M977.5 144.5l-5 5" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
+  <text class="s" x="990" y="152">UID 3 · drops a line</text>
+  <text class="t" x="960" y="196">Verify btauth/1 callers,</text>
+  <text class="t" x="960" y="216">sign every response, and</text>
+  <text class="t" x="960" y="236">keep their own call log</text>
+
+  <!-- Validator -->
+  <rect class="card" x="380" y="340" width="440" height="150" rx="14"/>
+  <text class="h" x="400" y="372">Validator</text>
+  <text class="t" x="400" y="400">Verifies receipt signatures against the chain</text>
+  <text class="t" x="400" y="422">Re-checks a sample · hidden tests · compares miner logs</text>
+  <text class="t" x="400" y="444">Distrusts the gateway only on persistent or repeated gaps</text>
+  <text class="t" x="400" y="466">Weights come only from verified, paid receipts</text>
+
+  <!-- Chain -->
+  <rect class="band" x="40" y="540" width="1120" height="70" rx="14"/>
+  <text class="h" x="60" y="572">Subtensor chain</text>
+  <text class="t" x="60" y="594">Deposits and gamma spends · services document url · miner axons · weights: timelock commit, then drand reveal · incentive</text>
+
+  <!-- 1 request / 4 answer -->
+  <path class="key" d="M260 100H372" marker-end="url(#ak)"/>
+  <circle class="badge" cx="290" cy="84" r="9"/><text class="bn" x="290" y="88" text-anchor="middle">1</text>
+  <text class="l" x="304" y="88">Request</text>
+  <path class="key" d="M380 160H268" marker-end="url(#ak)"/>
+  <circle class="badge" cx="290" cy="178" r="9"/><text class="bn" x="290" y="182" text-anchor="middle">4</text>
+  <text class="l" x="304" y="182">Answer</text>
+
+  <!-- 2 to miners / signed answers back -->
+  <path class="key" d="M820 100H932" marker-end="url(#ak)"/>
+  <circle class="badge" cx="846" cy="84" r="9"/><text class="bn" x="846" y="88" text-anchor="middle">2</text>
+  <text class="l" x="860" y="88">To all</text>
+  <path class="line" d="M940 160H828" marker-end="url(#a)"/>
+  <text class="l" x="838" y="182">Signed</text>
+  <text class="l" x="838" y="198">answers</text>
+
+  <!-- receipts to validator -->
+  <path class="key" d="M520 290V332" marker-end="url(#ak)"/>
+  <text class="l" x="530" y="318">Signed receipts</text>
+
+  <!-- validator checks miners directly -->
+  <path class="line" d="M820 400H1050V298" marker-end="url(#a)"/>
+  <text class="l" x="838" y="392">Hidden tests, miner logs</text>
+
+  <!-- 5 weights -->
+  <path class="key" d="M600 490V532" marker-end="url(#ak)"/>
+  <circle class="badge" cx="620" cy="511" r="9"/><text class="bn" x="620" y="515" text-anchor="middle">5</text>
+  <text class="l" x="634" y="515">Weights</text>
+
+  <!-- customer pays on chain; gateway credits from finalized blocks -->
+  <path class="line" d="M150 210V532" marker-end="url(#a)"/>
+  <text class="l" x="160" y="372">Deposit TAO or</text>
+  <text class="l" x="160" y="388">spend gamma</text>
+  <path class="line" d="M340 540V230H372" marker-end="url(#a)"/>
+  <text class="l" x="352" y="306">Credits</text>
+  <text class="l" x="352" y="322">at finality</text>
+
+  <!-- incentive back to miners -->
+  <path class="line" d="M1110 540V298" marker-end="url(#a)"/>
+  <text class="l" x="1118" y="420">Incentive</text>
+</svg>

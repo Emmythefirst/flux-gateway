@@ -46,6 +46,9 @@ Notes:
 
 ## The loop
 
+![Flux architecture](docs/architecture.svg)
+
+
 1. A customer deposits test TAO on chain and calls the gateway with an API key.
 2. The gateway sends the request to every miner, signed with btauth/1.
 3. The subnet owner's checker scores each answer. The example task is invoice extraction, which
@@ -64,6 +67,7 @@ client. See [docs/gamma-and-services.md](docs/gamma-and-services.md).
 
 What is real and what is not: [docs/real-vs-simulated.md](docs/real-vs-simulated.md).
 Testnet plan and how to get test TAO: [docs/testnet-plan.md](docs/testnet-plan.md).
+Demo video script: [docs/demo-script.md](docs/demo-script.md). Go-to-market: [docs/go-to-market.md](docs/go-to-market.md).
 
 ## Keys
 
