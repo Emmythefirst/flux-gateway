@@ -89,6 +89,46 @@ button { font: inherit; color: inherit; }
 
 .card { background: var(--surface); border-radius: var(--r-card); box-shadow: var(--shadow); }
 
+/* ---- latest run ---- */
+.section-note a { color: inherit; }
+.run { overflow: hidden; }
+.run-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr); }
+.run-col { padding: var(--s5); min-width: 0; display: flex; flex-direction: column; }
+.run-col + .run-col { border-left: 1px solid var(--hair); }
+.eyebrow { font-size: 12px; font-weight: 500; color: var(--ink-2); margin-bottom: var(--s3); }
+.invoice { margin: 0; padding: var(--s3); background: var(--fill); border-radius: var(--r-ctl); font: 11px/1.6 var(--mono); letter-spacing: 0; color: var(--ink); overflow-x: auto; white-space: pre; }
+.verdict { display: flex; align-items: center; gap: var(--s2); font-weight: 500; }
+.verdict-reason { margin: var(--s1) 0 0 24px; font-size: 13px; color: var(--ink-2); }
+.fields { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px var(--s4); margin: var(--s4) 0 0; font-size: 13px; }
+.fields dt { color: var(--ink-2); }
+.fields dd { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lines { list-style: none; margin: var(--s4) 0 0; padding: 0; font-size: 13px; }
+.lines li { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; gap: var(--s2); padding: 5px 0; border-top: 1px solid var(--hair); }
+.lines .desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lines .qty { color: var(--ink-2); }
+.lines .missing { color: var(--ink-3); }
+.lines .missing .desc { text-decoration: line-through; text-decoration-color: var(--bad); }
+.lines .missing .amt { font-size: 12px; }
+.amt { text-align: right; white-space: nowrap; }
+.sums { margin-top: auto; padding-top: var(--s3); border-top: 1px solid var(--hair); display: grid; gap: var(--s1); font-size: 13px; }
+.sum-row { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; gap: var(--s2); align-items: center; }
+.sum-row.total { color: var(--ink-2); }
+.run-meta { margin-top: auto; padding-top: var(--s3); font-size: 12px; color: var(--ink-3); }
+.muted { color: var(--ink-2); font-size: 13px; }
+.run-foot { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 2fr); border-top: 1px solid var(--hair); }
+.foot-cell { padding: var(--s4) var(--s5) var(--s5); }
+.foot-cell + .foot-cell { border-left: 1px solid var(--hair); }
+.foot-value { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+.foot-value.pending { font-size: 15px; font-weight: 500; display: flex; align-items: center; gap: var(--s2); padding: 6px 0; }
+.foot-note { margin-top: var(--s1); font-size: 13px; color: var(--ink-2); }
+.shares { display: grid; gap: var(--s2); }
+.share { display: grid; grid-template-columns: 56px minmax(0, 1fr) 4ch; gap: var(--s3); align-items: center; font-size: 13px; }
+.share-uid { font-weight: 500; }
+.share-val { text-align: right; }
+.track.wide-track { width: 100%; }
+.pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: pulse 1.6s var(--ease) infinite; }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+
 /* ---- stat tiles ---- */
 .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s4); margin-top: var(--s6); }
 .tile { padding: var(--s5); }
@@ -168,11 +208,16 @@ button { font: inherit; color: inherit; }
 
 /* ---- smaller screens ---- */
 @media (max-width: 900px) {
+  .run-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .run-grid > .run-col:first-child { grid-column: 1 / -1; border-bottom: 1px solid var(--hair); }
+  .run-grid > .run-col:nth-child(2) { border-left: 0; }
   .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .split { grid-template-columns: minmax(0, 1fr); }
   .split .section + .section { margin-top: var(--s8); }
 }
 @media (max-width: 640px) {
+  .run-grid, .run-foot { grid-template-columns: minmax(0, 1fr); }
+  .run-col + .run-col, .foot-cell + .foot-cell { border-left: 0; border-top: 1px solid var(--hair); }
   .page { padding: var(--s6) var(--s4) var(--s12); }
   .header-inner { padding: 0 var(--s4); }
   .tile { padding: var(--s4); }

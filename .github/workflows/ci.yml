@@ -3,6 +3,9 @@ name: ci
 # Unit tests, then the full five-step loop on a FRESH local subtensor chain with commit-reveal ON:
 # the validator's weights are timelock-encrypted and the chain reveals them itself once the drand
 # round arrives. GitHub's runners have fast internet, which the local node needs to fetch drand.
+# The demo sets tempo 100 (testnet uses 99): the chain reveals a commit only during the one epoch
+# after it, and the localnet default (tempo 10, 0.25 s blocks) leaves a 2.5 s window, too short for
+# drand to arrive. Tempo 100 gives about 25 s. See docs/real-vs-simulated.md.
 on:
   push:
     branches: [main]

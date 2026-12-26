@@ -6,16 +6,19 @@
 //   flux demo --commit-reveal   either, with commit-reveal ON (needs live drand; tempo 100)
 //   flux demo --hosted   Flux as a VALIDATOR'S service on a subnet owned by a separate host team
 //   flux setup   testnet: join subnet N as a validator's service (keys from FLUX_KEY_* env vars)
+//   flux request [--junk]   send one real invoice into a running stack (watch it on the dashboard)
 //   flux key <customer-ss58>   create an API key for a customer address
-import { existsSync } from 'node:fs'
-import { configPath, defaultConfig, loadConfig, saveConfig, dbPath } from '../core/config.ts'
-import { cryptoReady } from '../core/crypto.ts'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { configPath, defaultConfig, loadConfig, saveConfig, dbPath, fluxHome } from '../core/config.ts'
+import { cryptoReady, keyFromUri } from '../core/crypto.ts'
 import { openDb } from '../core/db.ts'
-import { createApiKey } from '../gateway/billing.ts'
+import { createApiKey, lookupApiKey } from '../gateway/billing.ts'
+import { generateInvoice } from '../examples/invoice/invoice.ts'
 import { ensureLocalChain, bootstrapLocal } from './bootstrap.ts'
 import { startServices } from './stack.ts'
 import { joinSubnetAsValidator } from './join.ts'
-import { connect } from '../core/chain.ts'
+import { connect, send, TAO } from '../core/chain.ts'
 
 const [cmd, ...args] = process.argv.slice(2)
 import { demo } from './demo.ts'
@@ -75,12 +78,42 @@ async function start() {
   say(c.bold(`\nFlux is running on netuid ${cfg.netuid}. Dashboard: http://127.0.0.1:${cfg.gateway.port}/   (Ctrl-C stops everything)\n`))
 }
 
+/** Send one real invoice into a RUNNING stack (`flux start`) as the local dev customer, so you can
+ *  watch it on the dashboard. First use: creates an API key and deposits 1 test TAO on chain.
+ *  --junk sends text that isn't an invoice (no miner can answer; not charged). LOCAL CHAIN ONLY. */
+async function request() {
+  const cfg = loadConfig()
+  if (cfg.network !== 'local') throw new Error('`flux request` uses the local dev customer; on testnet call the service with btcli')
+  const gw = `http://127.0.0.1:${cfg.gateway.port}`
+  const info: any = await fetch(`${gw}/v1/info`).then(r => r.json()).catch(() => { throw new Error('gateway not reachable; run `npm run flux -- start` first') })
+  await cryptoReady()
+  const keyFile = join(fluxHome(), 'dev-customer-key') // local dev only; the gateway stores just its hash
+  let key = existsSync(keyFile) ? readFileSync(keyFile, 'utf8').trim() : ''
+  const db = openDb(dbPath())
+  if (!key || !lookupApiKey(db, key)) { key = createApiKey(db, keyFromUri(cfg.keys.customer).address).key; writeFileSync(keyFile, key + '\n', { mode: 0o600 }) }
+  const auth = { authorization: `Bearer ${key}` }
+  const balance = async () => Number(((await fetch(`${gw}/v1/balance`, { headers: auth }).then(r => r.json())) as any).remaining_tao)
+  if ((await balance()) < cfg.gateway.priceRao / 1e9) {
+    const api = await connect(cfg.ws)
+    await send(api, api.tx.balances.transferKeepAlive(info.billing_address, 1n * TAO), keyFromUri(cfg.keys.customer), 'deposit')
+    await api.disconnect()
+    say(c.dim('deposited 1 test TAO on chain; waiting for finality…'))
+    for (let i = 0; i < 120 && (await balance()) < 1; i++) await new Promise(r => setTimeout(r, 500))
+  }
+  const text = args.includes('--junk') ? 'Hello, could you check my order status?' : generateInvoice(Math.floor(Math.random() * 1e9)).request.text
+  const res = await fetch(`${gw}/v1/extract`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ text }) })
+  const out: any = await res.json()
+  for (const r of out.receipts ?? []) say(`  UID ${r.miner_uid}  ${r.pass ? c.green('PASS') : c.red('FAIL')}  ${r.reason}`)
+  say(res.status === 200 ? `answered by UID ${out.miner_uid}; charged ${out.charged_tao} TAO; balance ${await balance()} TAO` : `${res.status} ${out.error} (not charged)`)
+  say(c.dim(`dashboard: ${gw}/#${out.request_id}`))
+}
+
 async function key(addr: string) {
   if (!addr) throw new Error('usage: flux key <customer-ss58>')
   const { id, key } = createApiKey(openDb(dbPath()), addr)
   say(`${id}: ${key}\n(shown once; only its hash is stored)`)
 }
 
-const cmds: Record<string, () => Promise<unknown>> = { init, setup, start, demo: () => demo(args.includes('--gamma') ? 'gamma' : 'tao', { commitReveal: args.includes('--commit-reveal'), hosted: args.includes('--hosted') }), key: () => key(args[0]) }
-if (!cmds[cmd]) { say('usage: flux init [--network test --netuid N --public-url URL] | setup [--stake TAO] | start | demo [--gamma] [--commit-reveal] [--hosted] | key <customer-ss58>'); process.exit(1) }
+const cmds: Record<string, () => Promise<unknown>> = { init, setup, start, request, demo: () => demo(args.includes('--gamma') ? 'gamma' : 'tao', { commitReveal: args.includes('--commit-reveal'), hosted: args.includes('--hosted') }), key: () => key(args[0]) }
+if (!cmds[cmd]) { say('usage: flux init [--network test --netuid N --public-url URL] | setup [--stake TAO] | start | request [--junk] | demo [--gamma] [--commit-reveal] [--hosted] | key <customer-ss58>'); process.exit(1) }
 cmds[cmd]().then(r => { if (cmd !== 'start') process.exit(cmd === 'demo' && r === false ? 1 : 0) }, e => { console.error(c.red(`error: ${e.message}`)); process.exit(1) })

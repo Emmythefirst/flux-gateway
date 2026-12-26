@@ -97,7 +97,43 @@ async function build(ctx: DashboardContext) {
   const vs = existsSync(statusFile) ? JSON.parse(readFileSync(statusFile, 'utf8')) : null
   const lastUpdate = weightsFrom ? Number(((await q.lastUpdate(netuid)).toJSON() as number[])[weightsFrom.uid] ?? 0) : null
 
+  // ---- the latest run, told as one story: request in, both answers, the check, the charge, the weights ----
+  // Bodies come from the gateway's short-lived audit store (kept so validators can re-check samples);
+  // after it expires the run is still shown, from receipts and hashes only.
+  let live: unknown = null
+  const latest = (db.prepare("SELECT request_id, key_id, charged_rao, created_at FROM requests WHERE status = 'answered' ORDER BY created_at DESC LIMIT 1").get() as { request_id: string; key_id: string; charged_rao: number; created_at: string } | undefined)
+  if (latest) {
+    const bodies = new Map((db.prepare('SELECT miner_hotkey, body FROM audit WHERE request_id = ?').all(latest.request_id) as { miner_hotkey: string; body: string }[]).map(r => [r.miner_hotkey, r.body]))
+    const parse = (s?: string) => { try { return s ? JSON.parse(s) : null } catch { return null } }
+    const uidOf = new Map(neurons.map(n => [n.hotkey, n.uid]))
+    const rs = receiptsFor(latest.request_id)
+    // when were the weights set, and was that after this request? (block timestamp from the chain)
+    let setAtTime: string | null = null
+    if (lastUpdate) {
+      const at: any = await api.at((await api.rpc.chain.getBlockHash(lastUpdate)).toHex())
+      setAtTime = new Date(Number((await at.query.timestamp.now()).toString())).toISOString()
+    }
+    live = {
+      id: latest.request_id,
+      at: latest.created_at,
+      text: parse(bodies.get(''))?.text ?? null,
+      unit: unitOf(latest.key_id),
+      charged: latest.charged_rao / 1e9,
+      answers: rs.map(r => ({
+        uid: r.miner_uid, hotkey: short(r.miner_hotkey), pass: r.pass, score: r.score, reason: r.reason, latencyMs: r.latency_ms,
+        chosen: r.chosen, status: r.status, signature: short(r.signature), answer: parse(bodies.get(r.miner_hotkey)),
+      })),
+      weights: {
+        setAt: lastUpdate, setAtTime, afterRequest: setAtTime ? setAtTime > latest.created_at : false,
+        shares: (weightsFrom?.row ?? []).map(([uid, w]) => ({ uid, share: weightSum ? w / weightSum : 0 })).filter(x => uidOf.size === 0 || [...uidOf.values()].includes(x.uid)),
+        incentive: ctx.miners().map(m => ({ uid: m.uid, share: incentiveSum ? (incentive[m.uid] ?? 0) / incentiveSum : 0 })),
+        validatorState: vs?.set ?? null,
+      },
+    }
+  }
+
   return {
+    live,
     service: { netuid, role: ctx.role, hotkey: short(ctx.serviceHotkey), checker: ctx.checker, priceTao: ctx.priceRao / 1e9, priceGamma: ctx.priceGamma / 1e9, block },
     totals: { requests: t.n, answered: t.answered ?? 0, passRate: answers ? passing / answers : null, answers, revenue, customers: customers.length },
     miners,

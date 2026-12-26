@@ -7,7 +7,16 @@ type Unit = 'tao' | 'gamma'
 interface Call { uid: number; pass: boolean; score: number; reason: string; latencyMs: number; status: string; chosen: boolean }
 interface Req { id: string; at: string; answered: boolean; unit: Unit; charged: number; calls: Call[] }
 interface Miner { uid: number; hotkey: string; calls: number; passes: number; score: number | null; latencyMs: number | null; weight: number | null; incentive: number | null; lastFailure: string | null }
+interface LineItem { description: string; quantity: number; unit_price: number; amount: number }
+interface Invoice { vendor?: string; invoice_number?: string; date?: string; currency?: string; line_items?: LineItem[]; total?: number }
+interface LiveAnswer { uid: number; hotkey: string; pass: boolean; score: number; reason: string; latencyMs: number; chosen: boolean; status: string; signature: string; answer: Invoice | null }
+interface Live {
+  id: string; at: string; text: string | null; unit: Unit; charged: number
+  answers: LiveAnswer[]
+  weights: { setAt: number | null; setAtTime: string | null; afterRequest: boolean; shares: { uid: number; share: number }[]; incentive: { uid: number; share: number }[]; validatorState: string | null }
+}
 interface Snapshot {
+  live: Live | null
   service: { netuid: number; role: 'owner' | 'validator'; hotkey: string; checker: string; priceTao: number; priceGamma: number; block: number }
   totals: { requests: number; answered: number; passRate: number | null; answers: number; revenue: { tao: number; gamma: number }; customers: number }
   miners: Miner[]
@@ -85,6 +94,117 @@ function Tile({ label, value, foot, dot }: { label: string; value: string; foot:
       </div>
       <div className="tile-foot">{foot}</div>
     </div>
+  )
+}
+
+// ---- the latest run: request in, both answers side by side, the check, the charge, the weights ----
+const money = (x: number | undefined) => (typeof x === 'number' && Number.isFinite(x) ? x.toFixed(2) : '—')
+const sumLines = (inv: Invoice | null) => Math.round((inv?.line_items ?? []).reduce((a, li) => a + (Number(li.amount) || 0), 0) * 100) / 100
+
+function AnswerColumn({ a, reference }: { a: LiveAnswer; reference: Invoice | null }) {
+  const inv = a.answer
+  const reported = new Set((inv?.line_items ?? []).map(li => li.description))
+  const missing = a.chosen || !reference ? [] : (reference.line_items ?? []).filter(li => !reported.has(li.description))
+  const sum = sumLines(inv)
+  const adds = inv && typeof inv.total === 'number' && Math.abs(sum - inv.total) <= 0.01
+  return (
+    <div className="run-col">
+      <div className="eyebrow">Answer · UID {a.uid}</div>
+      <div className={`verdict ${a.pass ? 'pass' : 'fail'}`}>
+        {a.pass ? <Check /> : <Cross />}
+        <span>{a.pass ? (a.chosen ? 'Passed · returned to the customer' : 'Passed') : 'Rejected by the owner’s check'}</span>
+      </div>
+      {!a.pass && <p className="verdict-reason">{a.reason}</p>}
+      {inv ? (
+        <>
+          <dl className="fields">
+            <dt>Vendor</dt><dd>{inv.vendor || '—'}</dd>
+            <dt>Invoice</dt><dd>{inv.invoice_number || '—'}</dd>
+            <dt>Date</dt><dd>{inv.date || '—'}</dd>
+          </dl>
+          <ul className="lines">
+            {(inv.line_items ?? []).map((li, i) => (
+              <li key={i}><span className="qty">{li.quantity} ×</span><span className="desc">{li.description}</span><span className="amt">{money(li.amount)}</span></li>
+            ))}
+            {missing.map((li, i) => (
+              <li key={`m${i}`} className="missing"><span className="qty">{li.quantity} ×</span><span className="desc">{li.description}</span><span className="amt">not reported</span></li>
+            ))}
+          </ul>
+          <div className="sums">
+            <div className={`sum-row${adds ? '' : ' off'}`}>{adds ? <Check /> : <Cross />}<span>Lines add up to</span><span className="amt">{money(sum)}</span></div>
+            <div className="sum-row total"><span />Total {inv.currency ?? ''}<span className="amt">{money(inv.total)}</span></div>
+          </div>
+        </>
+      ) : <p className="muted">Answer body no longer kept (the audit window has passed). The signed receipt remains.</p>}
+      <div className="run-meta">{a.status === 'ok' ? `${a.latencyMs} ms · score ${a.score.toFixed(2)}` : a.status} · signed {a.signature}</div>
+    </div>
+  )
+}
+
+function LiveRun({ live }: { live: Live | null }) {
+  if (!live) {
+    return (
+      <section className="section" aria-labelledby="latest">
+        <div className="section-head"><h2 className="section-title" id="latest">Latest run</h2></div>
+        <div className="card empty"><strong>Waiting for the first paid request</strong>In a second terminal run <code>npm run flux -- request</code>.</div>
+      </section>
+    )
+  }
+  const chosen = live.answers.find(a => a.chosen) ?? null
+  const ordered = [...live.answers].sort((x, y) => Number(y.chosen) - Number(x.chosen) || x.uid - y.uid)
+  const w = live.weights
+  const lines = (live.text ?? '').split('\n')
+  const after = w.afterRequest && w.setAtTime ? Math.max(0, Math.round((Date.parse(w.setAtTime) - Date.parse(live.at)) / 1000)) : null
+  return (
+    <section className="section" aria-labelledby="latest">
+      <div className="section-head">
+        <h2 className="section-title" id="latest">Latest run</h2>
+        <span className="section-note">{time(live.at)} · <a href={`#${live.id}`}>{live.id.slice(0, 12)}…</a></span>
+      </div>
+      <div className="card run">
+        <div className="run-grid">
+          <div className="run-col">
+            <div className="eyebrow">Request in</div>
+            {live.text ? <pre className="invoice">{lines.join('\n')}</pre> : <p className="muted">Request body no longer kept (the audit window has passed).</p>}
+            <div className="run-meta">Sent to {live.answers.length} miners, each signed with btauth/1</div>
+          </div>
+          {ordered.map(a => <AnswerColumn key={a.uid} a={a} reference={chosen?.answer ?? null} />)}
+        </div>
+        <div className="run-foot">
+          <div className="foot-cell">
+            <div className="eyebrow">Charge</div>
+            <div className="foot-value">{amount(live.charged, live.unit)}</div>
+            <div className="foot-note">Only the passing answer is billed</div>
+          </div>
+          <div className="foot-cell wide">
+            <div className="eyebrow">Weights on chain</div>
+            {after != null ? (
+              <>
+                <div className="shares">
+                  {live.answers.map(a => {
+                    const s = w.shares.find(x => x.uid === a.uid)?.share ?? 0
+                    return (
+                      <div className="share" key={a.uid}>
+                        <span className="share-uid">UID {a.uid}</span>
+                        <div className="track wide-track" aria-hidden="true"><div className="fill" style={{ width: `${Math.round(s * 100)}%` }} /></div>
+                        <span className="share-val">{pct(s)}</span>
+                      </div>
+                    )
+                  })}
+                </div>
+                <div className="foot-note">Set at block {int.format(w.setAt ?? 0)}, {after} s after this request, from verified receipts only</div>
+                {w.incentive.some(x => x.share > 0) && <div className="foot-note">Incentive this epoch: {w.incentive.map(x => `UID ${x.uid} ${pct(x.share)}`).join(' · ')}</div>}
+              </>
+            ) : (
+              <>
+                <div className="foot-value pending"><span className="pulse" />Waiting for the validator</div>
+                <div className="foot-note">{w.validatorState ?? 'Verifying receipts'}</div>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </section>
   )
 }
 
@@ -243,6 +363,7 @@ function App() {
         </p>
         {data && (
           <>
+            <LiveRun live={data.live} />
             <Tiles d={data} />
             <Miners miners={data.miners} />
             <div className="split section">
