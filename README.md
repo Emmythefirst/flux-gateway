@@ -9,8 +9,8 @@ validators reward miners from those receipts.
 An ordinary API gateway handles keys, limits and billing. Flux also checks each answer and
 records which miner produced it, so rewards follow real, paid work.
 
-> Status: early prototype for the 2026 Bittensor Global Hackathon (Track 2). It runs
-> against a **local** subtensor chain. Testnet comes next. It never uses mainnet.
+> Status: prototype for the 2026 Bittensor Global Hackathon (Track 2). CI runs the whole loop on
+> every push, on a fresh **local** subtensor chain with commit-reveal **on**. It never uses mainnet.
 
 ## Quick start
 

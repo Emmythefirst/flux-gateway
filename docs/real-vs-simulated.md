@@ -18,15 +18,33 @@ Flux runs against a real subtensor node. Nothing on the chain side is mocked.
 
 ## Different from mainnet, on purpose
 
-- **Commit-reveal is off on the local chain.** New subnets default to commit-reveal on, and the local
-  node fetches the drand randomness for revealing over HTTP with a short deadline. On a slow
-  connection the pulses stall and weights never reveal. The owner turns commit-reveal off with a
-  real hyperparameter call. When commit-reveal is on, the validator commits through the official
-  Python SDK (`python/set_weights.py`). That path is not yet proven end to end; testnet is next.
+- **Commit-reveal: proven in CI with the default (on).** Every push runs the five-step demo on a
+  fresh local chain with commit-reveal **on** (`flux demo --commit-reveal`): test TAO and gamma,
+  owner-run and as a validator's service. The validator commits through the official Python SDK.
+  From chain history the demo shows:
+  - a plain `set_weights` refused
+  - a timelocked commit stored with no plaintext weights
+  - the **chain itself** decrypting and applying the weights once the drand round arrived
+
+  Those weights equal the weights recomputed from the verified receipts. In GitHub Actions run
+  52001362696 the reveal came 3–93 blocks after the commit in all four jobs.
+  Two local-chain settings make this possible:
+  - **Tempo 100**, set by sudo. The chain reveals a commit only during the one epoch
+    `reveal_period` after it, if the drand pulse is stored by then. At the localnet default
+    (tempo 10, 0.25 s blocks) that window is 2.5 s, too short for drand fetch latency. Testnet's
+    tempo is 99.
+  - **Live drand.** The local node fetches drand over HTTP. On a slow connection the pulses stall
+    and nothing reveals, which is what happened in Phase 0. The plain `flux demo` (no flag)
+    therefore runs with commit-reveal **off**, an owner hyperparameter, so it works on any
+    connection. A testnet run is now a bonus, not a requirement.
 - **Admin freeze window set to 0 by sudo.** On the local chain the freeze window equals the tempo, so
   owner hyperparameter changes would always be frozen. Testnet does not need this.
 - **Fast blocks.** 0.25-second blocks, so the 100-block weights rate limit takes about 25 seconds
   instead of about 20 minutes.
+- **Flux as a validator's service** (`flux demo --hosted`). A separate local "host team" key owns
+  the subnet and runs its own miner, standing in for a Track 1 team. Flux joins with no owner
+  rights. Its receipts are trusted only because the chain shows its validator hotkey holds a permit
+  and has published the service. The host's miner is never called.
 - **TAO/USD price on the local chain is simulated.** Minting gamma needs a TAO/USD price. On the
   local chain, root appoints a dev oracle (`//FluxOracle`) that feeds a fixed $400/TAO every 30
   seconds. Testnet already has a real oracle. Everything else about gamma (`set_service`, mint,
