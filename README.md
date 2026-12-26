@@ -16,9 +16,10 @@ Needs Node 22.13+ and Docker. The Python tests also need [uv](https://docs.astra
 
 ```bash
 npm install
-npm run flux -- start     # local chain in Docker, subnet, 2 miners, gateway, validator
-npm run flux -- demo      # in a second terminal: runs the five-step loop
+npm run flux -- demo      # ONE command: fresh local chain, subnet, 2 miners, gateway, validator,
+                          # then all five loop steps with PASS/FAIL for each (about 2 minutes)
 npm test                  # unit tests (run `npm run py:setup` first for the Python interop tests)
+npm run flux -- start     # or: keep the whole stack running for your own requests
 ```
 
 ## The loop
@@ -28,8 +29,13 @@ npm test                  # unit tests (run `npm run py:setup` first for the Pyt
 3. The subnet owner's checker scores each answer. The example task is invoice extraction, which
    checks the schema, the line maths, the total, and that every field appears in the source text.
 4. The customer gets the best passing answer and is charged only if an answer passed.
-5. The validator verifies the gateway's signed receipts, re-checks a sample itself, sends its own
-   hidden tests, and sets weights on chain **from verified receipts only**.
+5. The validator verifies the gateway's signed receipts and sets weights on chain **from verified,
+   paid receipts only**. Its own re-checks of sampled answers and its hidden test requests never add
+   to a miner's score. They decide whether the gateway is trusted: if either contradicts the
+   receipts, the validator sets no weights. The demo recomputes the weights from the receipts on its
+   own and checks that they equal what is on chain.
+
+What is real and what is not: [docs/real-vs-simulated.md](docs/real-vs-simulated.md).
 
 ## Keys
 

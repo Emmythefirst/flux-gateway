@@ -5,10 +5,11 @@ import type { FluxConfig } from '../core/config.ts'
 import { keyFromUri } from '../core/crypto.ts'
 import { connect, send, st, stx, TAO, waitBlocks, ipToU128, type Api } from '../core/chain.ts'
 
-export async function ensureLocalChain(cfg: FluxConfig, log: (s: string) => void): Promise<Api> {
-  try { return await connect(cfg.ws, 4_000) } catch { /* not running */ }
+/** Connect to the local chain, starting it in Docker if needed. `fresh` always replaces it with a new chain. */
+export async function ensureLocalChain(cfg: FluxConfig, log: (s: string) => void, fresh = false): Promise<Api> {
+  if (!fresh) { try { return await connect(cfg.ws, 4_000) } catch { /* not running */ } }
   if (cfg.network !== 'local') throw new Error(`cannot reach ${cfg.ws}`)
-  log(`starting local chain (${cfg.localImage}) in Docker…`)
+  log(`starting a ${fresh ? 'fresh ' : ''}local chain (${cfg.localImage}) in Docker…`)
   try { execFileSync('docker', ['rm', '-f', 'flux_local_chain'], { stdio: 'ignore' }) } catch { /* none */ }
   execFileSync('docker', ['run', '-d', '--rm', '--name', 'flux_local_chain', '-p', '9944:9944', '-p', '9945:9945', cfg.localImage], { stdio: 'ignore' })
   for (let i = 0; i < 60; i++) {

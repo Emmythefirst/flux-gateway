@@ -9,7 +9,7 @@ export type CallStatus = 'ok' | 'timeout' | 'error' | 'bad_signature'
 export interface ReceiptBody {
   v: 1
   request_id: string
-  /** Genesis hash of the chain the subnet lives on, so receipts can't be replayed onto another chain. */
+  /** Chain instance id (genesis hash : block 1 hash), so receipts can't be replayed onto another chain. */
   chain: string
   netuid: number
   gateway_hotkey: string

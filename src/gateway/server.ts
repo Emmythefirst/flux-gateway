@@ -7,7 +7,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { loadConfig, dbPath } from '../core/config.ts'
 import { cryptoReady, keyFromUri, randomId, sha256Hex, verifySr25519 } from '../core/crypto.ts'
-import { connect, metagraph, raoToTao, type Neuron } from '../core/chain.ts'
+import { connect, metagraph, raoToTao, chainId, type Neuron } from '../core/chain.ts'
 import { openDb, kvGet, kvSet } from '../core/db.ts'
 import { sign as btSign, verify as btVerify, AuthError, NonceStore } from '../core/btauth.ts'
 import { signReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt, type CallStatus } from '../core/receipts.ts'
@@ -26,15 +26,16 @@ const billing = keyFromUri(cfg.keys.billing)
 const db = openDb(dbPath())
 const api = await connect(cfg.ws)
 
-// A restarted local chain is a NEW chain (new genesis, block numbers from 0). Billing state from the
-// old chain must not carry over: the deposit cursor would skip new blocks and old credit would count.
-const genesis = api.genesisHash.toHex()
-const knownGenesis = kvGet(db, 'chain.genesis')
-if (knownGenesis && knownGenesis !== genesis) {
-  console.log(`new chain detected (genesis ${genesis.slice(0, 10)}… != ${knownGenesis.slice(0, 10)}…): clearing deposits, credit, receipts and audit data from the old chain`)
+// A restarted local chain is a NEW chain (block numbers from 0) even though its genesis hash is the
+// same. Billing state from the old chain must not carry over: the deposit cursor would skip new
+// blocks and old credit would count. Chain instance id = genesis + block 1 hash.
+const genesis = await chainId(api)
+const knownGenesis = kvGet(db, 'chain.id')
+if (knownGenesis !== genesis && (knownGenesis || kvGet(db, 'chain.genesis'))) {
+  console.log(`new chain instance detected: clearing deposits, credit, receipts and audit data from the old chain`)
   db.exec("DELETE FROM deposits; DELETE FROM accounts; DELETE FROM requests; DELETE FROM receipts; DELETE FROM audit; DELETE FROM kv WHERE k LIKE 'deposits.%';")
 }
-kvSet(db, 'chain.genesis', genesis)
+kvSet(db, 'chain.id', genesis)
 
 // ---- miners and validators from the metagraph ----
 let neurons: Neuron[] = []

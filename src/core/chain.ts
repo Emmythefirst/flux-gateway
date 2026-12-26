@@ -73,3 +73,17 @@ export async function metagraph(api: ApiPromise, netuid: number): Promise<Neuron
   }
   return out
 }
+
+/**
+ * Identity of this chain INSTANCE. Every local chain starts from the same chain spec, so the genesis
+ * hash alone is identical across restarts; block 1 carries a timestamp and differs per instance.
+ * On a long-lived network (testnet) this is stable.
+ */
+export async function chainId(api: ApiPromise): Promise<string> {
+  const zero = '0x' + '0'.repeat(64)
+  for (;;) {
+    const h1 = (await api.rpc.chain.getBlockHash(1)).toHex()
+    if (h1 !== zero) return `${api.genesisHash.toHex()}:${h1}`
+    await new Promise(r => setTimeout(r, 250))
+  }
+}

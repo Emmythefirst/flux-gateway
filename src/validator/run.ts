@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { loadConfig, fluxHome } from '../core/config.ts'
 import { cryptoReady, keyFromUri, sha256Hex, verifySr25519, randomId, canonicalJson } from '../core/crypto.ts'
-import { connect, metagraph, ownerHotkey, send, st, stx, bestBlock, type Neuron } from '../core/chain.ts'
+import { connect, metagraph, ownerHotkey, send, st, stx, bestBlock, chainId, type Neuron } from '../core/chain.ts'
 import { sign as btSign } from '../core/btauth.ts'
 import { verifyReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt } from '../core/receipts.ts'
 import { weightsFromReceipts, crossCheck, type ScoreTally } from '../core/weights.ts'
@@ -23,6 +23,7 @@ const netuid = cfg.netuid
 await cryptoReady()
 const me = keyFromUri(cfg.keys.validatorHot)
 const api = await connect(cfg.ws)
+const thisChain = await chainId(api)
 const gatewayUrl = process.env.FLUX_GATEWAY_URL ?? `http://127.0.0.1:${cfg.gateway.port}`
 const log = (...a: unknown[]) => console.log(...a)
 
@@ -79,7 +80,7 @@ async function tick() {
     const { receipts, next } = (await res.json()) as { receipts: Receipt[]; next: number }
     cursor = next
     for (const r of receipts) {
-      const v = verifyReceipt(r, owner, api.genesisHash.toHex())
+      const v = verifyReceipt(r, owner, thisChain)
       if (!v.ok || r.netuid !== netuid) { rejectedReceipts++; log(`rejected receipt ${r.request_id}: ${v.why ?? 'wrong netuid'}`); continue }
       window.push(r)
     }
