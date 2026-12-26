@@ -1,0 +1,183 @@
+// Flux gateway.
+//   POST /v1/extract     customer request (Authorization: Bearer <api key>, optional Idempotency-Key)
+//   GET  /v1/balance     customer credit
+//   GET  /v1/receipts    signed receipts (hashes only), public, for validators and auditors
+//   GET  /v1/audit/:id   raw bodies for one request, btauth/1-signed by a permitted validator only
+//   GET  /v1/info        netuid, gateway hotkey, billing address, price, miners
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { loadConfig, dbPath } from '../core/config.ts'
+import { cryptoReady, keyFromUri, randomId, sha256Hex, verifySr25519 } from '../core/crypto.ts'
+import { connect, metagraph, raoToTao, type Neuron } from '../core/chain.ts'
+import { openDb, kvGet, kvSet } from '../core/db.ts'
+import { sign as btSign, verify as btVerify, AuthError, NonceStore } from '../core/btauth.ts'
+import { signReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt, type CallStatus } from '../core/receipts.ts'
+import type { Checker, CheckResult } from '../checker/types.ts'
+import { invoiceChecker } from '../examples/invoice/checker.ts'
+import { reserve, refund, settle, balance, lookupApiKey, type ApiKeyRow } from './billing.ts'
+import { watchDeposits } from './deposits.ts'
+
+const cfg = loadConfig()
+if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
+const netuid = cfg.netuid
+const checker: Checker<any, any> = invoiceChecker // the owner's plugin
+await cryptoReady()
+const gateway = keyFromUri(cfg.keys.ownerHot) // the subnet owner hotkey: verifiers read it from chain (SubnetOwnerHotkey)
+const billing = keyFromUri(cfg.keys.billing)
+const db = openDb(dbPath())
+const api = await connect(cfg.ws)
+
+// A restarted local chain is a NEW chain (new genesis, block numbers from 0). Billing state from the
+// old chain must not carry over: the deposit cursor would skip new blocks and old credit would count.
+const genesis = api.genesisHash.toHex()
+const knownGenesis = kvGet(db, 'chain.genesis')
+if (knownGenesis && knownGenesis !== genesis) {
+  console.log(`new chain detected (genesis ${genesis.slice(0, 10)}… != ${knownGenesis.slice(0, 10)}…): clearing deposits, credit, receipts and audit data from the old chain`)
+  db.exec("DELETE FROM deposits; DELETE FROM accounts; DELETE FROM requests; DELETE FROM receipts; DELETE FROM audit; DELETE FROM kv WHERE k LIKE 'deposits.%';")
+}
+kvSet(db, 'chain.genesis', genesis)
+
+// ---- miners and validators from the metagraph ----
+let neurons: Neuron[] = []
+const refresh = async () => { neurons = await metagraph(api, netuid) }
+await refresh()
+setInterval(() => refresh().catch(e => console.error('metagraph refresh failed', e.message)), 15_000).unref()
+const miners = () => neurons.filter(n => n.axon && n.hotkey !== gateway.address)
+
+// ---- deposits ----
+await watchDeposits(api, db, billing.address, (from, amt) => console.log(`credited deposit ${raoToTao(amt)} TAO from ${from.slice(0, 8)}…`))
+
+// ---- rate limit: token bucket per API key ----
+const buckets = new Map<string, { tokens: number; at: number }>()
+function allow(keyId: string): boolean {
+  const { capacity, refillPerSec } = cfg.gateway.rateLimit
+  const now = Date.now(), b = buckets.get(keyId) ?? { tokens: capacity, at: now }
+  b.tokens = Math.min(capacity, b.tokens + ((now - b.at) / 1000) * refillPerSec); b.at = now
+  buckets.set(keyId, b)
+  if (b.tokens < 1) return false
+  b.tokens -= 1
+  return true
+}
+
+// ---- idempotency: same key + Idempotency-Key returns the first result, never charges twice ----
+const idem = new Map<string, { at: number; result: Promise<{ status: number; body: unknown }> }>()
+setInterval(() => { const cut = Date.now() - 10 * 60_000; for (const [k, v] of idem) if (v.at < cut) idem.delete(k) }, 60_000).unref()
+
+// ---- one miner call ----
+interface CallResult { miner: Neuron; status: CallStatus; latency: number; raw?: Buffer; sig?: string; answer?: unknown; check: CheckResult }
+async function callMiner(m: Neuron, requestId: string, body: Buffer, request: unknown): Promise<CallResult> {
+  const t0 = performance.now()
+  const fail = (status: CallStatus, reason: string, extra: Partial<CallResult> = {}): CallResult => ({ miner: m, status, latency: Math.round(performance.now() - t0), check: { pass: false, score: 0, reason }, ...extra })
+  try {
+    const headers = btSign(gateway, { method: 'POST', target: '/extract', body, receiver: m.hotkey })
+    const res = await fetch(`http://${m.axon!.ip}:${m.axon!.port}/extract`, { method: 'POST', body, headers: { ...headers, 'content-type': 'application/json' }, signal: AbortSignal.timeout(cfg.gateway.minerTimeoutMs) })
+    const raw = Buffer.from(await res.arrayBuffer())
+    if (!res.ok) return fail('error', `miner returned HTTP ${res.status}`)
+    const sig = res.headers.get(MINER_SIGNATURE_HEADER) ?? ''
+    if (!verifySr25519(minerResponseMessage(requestId, sha256Hex(raw), gateway.address), sig, m.hotkey)) return fail('bad_signature', 'response not signed by the miner hotkey')
+    let answer: unknown
+    try { answer = JSON.parse(raw.toString('utf8')) } catch { return fail('ok', 'response is not JSON', { raw, sig }) }
+    const check = await checker.check(request, answer)
+    return { miner: m, status: 'ok', latency: Math.round(performance.now() - t0), raw, sig, answer, check: { pass: !!check.pass, score: Math.max(0, Math.min(1, Number(check.score) || 0)), reason: String(check.reason).slice(0, 200) } }
+  } catch (e: any) {
+    return e?.name === 'TimeoutError' ? fail('timeout', `no answer within ${cfg.gateway.minerTimeoutMs} ms`) : fail('error', `miner unreachable: ${e?.cause?.code ?? e?.message ?? e}`)
+  }
+}
+
+// ---- the core loop for one customer request ----
+async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?: string): Promise<{ status: number; body: unknown }> {
+  const ms = miners()
+  if (ms.length === 0) return { status: 503, body: { error: 'no_miners' } }
+  const price = cfg.gateway.priceRao
+  if (!reserve(db, key.customer_address, price)) return { status: 402, body: { error: 'insufficient_balance', deposit_to: billing.address, price_tao: raoToTao(price) } }
+  const requestId = randomId('req')
+  const body = Buffer.from(JSON.stringify({ request_id: requestId, text: request.text }))
+  const results = await Promise.all(ms.map(m => callMiner(m, requestId, body, request)))
+  const winner = results.filter(r => r.check.pass).sort((a, b) => b.check.score - a.check.score || a.latency - b.latency)[0]
+  const paid = !!winner
+  if (paid) settle(db, key.customer_address, price); else refund(db, key.customer_address, price)
+  const ts = new Date().toISOString()
+  const receipts: Receipt[] = results.map(r => signReceipt(gateway, {
+    v: 1, request_id: requestId, chain: genesis, netuid, gateway_hotkey: gateway.address, miner_hotkey: r.miner.hotkey, miner_uid: r.miner.uid,
+    request_sha256: sha256Hex(body), response_sha256: r.raw ? sha256Hex(r.raw) : null, miner_signature: r.sig ?? null,
+    status: r.status, pass: r.check.pass, score: r.check.score, reason: r.check.reason, latency_ms: r.latency, chosen: r === winner, paid, ts,
+  }))
+  const expires = Math.floor(Date.now() / 1000) + cfg.gateway.auditRetentionSec
+  db.exec('BEGIN')
+  try {
+    db.prepare('INSERT INTO requests (request_id, key_id, idempotency_key, status, charged_rao, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, key.id, idemKey ?? null, paid ? 'answered' : 'no_passing_answer', paid ? price : 0, ts)
+    const insR = db.prepare('INSERT INTO receipts (request_id, miner_hotkey, json) VALUES (?, ?, ?)')
+    for (const r of receipts) insR.run(requestId, r.miner_hotkey, JSON.stringify(r))
+    if (cfg.gateway.auditRetentionSec > 0) {
+      const insA = db.prepare('INSERT INTO audit (request_id, miner_hotkey, body, expires_at) VALUES (?, ?, ?, ?)')
+      insA.run(requestId, '', body.toString('utf8'), expires)
+      for (const r of results) if (r.raw) insA.run(requestId, r.miner.hotkey, r.raw.toString('utf8'), expires)
+    }
+    db.exec('COMMIT')
+  } catch (e) { db.exec('ROLLBACK'); throw e }
+  for (const r of results) console.log(`${requestId} uid ${r.miner.uid} ${r.status} ${r.check.pass ? 'PASS' : 'FAIL'} score=${r.check.score} ${r.latency}ms: ${r.check.reason}`)
+  if (!paid) return { status: 502, body: { error: 'no_passing_answer', request_id: requestId, charged_tao: '0', reasons: results.map(r => ({ miner_uid: r.miner.uid, reason: r.check.reason })), receipts } }
+  return { status: 200, body: { request_id: requestId, result: winner.answer, miner_hotkey: winner.miner.hotkey, miner_uid: winner.miner.uid, score: winner.check.score, charged_tao: raoToTao(price), receipts } }
+}
+setInterval(() => db.prepare('DELETE FROM audit WHERE expires_at < ?').run(Math.floor(Date.now() / 1000)), 60_000).unref()
+
+// ---- HTTP plumbing ----
+const send = (res: ServerResponse, status: number, body: unknown) => res.writeHead(status, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }).end(JSON.stringify(body))
+const readBody = (req: IncomingMessage, limit = 64 * 1024) => new Promise<Buffer>((ok, bad) => {
+  const chunks: Buffer[] = []; let n = 0
+  req.on('data', (c: Buffer) => { n += c.length; if (n > limit) { bad(new Error('body too large')); req.destroy() } else chunks.push(c) })
+  req.on('end', () => ok(Buffer.concat(chunks))); req.on('error', bad)
+})
+const apiKey = (req: IncomingMessage) => { const m = /^Bearer\s+(\S+)$/.exec(req.headers.authorization ?? ''); return m ? lookupApiKey(db, m[1]) : undefined }
+const auditNonces = new NonceStore()
+
+createServer(async (req, res) => {
+  const url = new URL(req.url ?? '/', 'http://x')
+  try {
+    if (req.method === 'GET' && url.pathname === '/v1/info') {
+      return send(res, 200, { netuid, gateway_hotkey: gateway.address, billing_address: billing.address, price_tao: raoToTao(cfg.gateway.priceRao), checker: checker.name, miners: miners().map(m => ({ uid: m.uid, hotkey: m.hotkey })) })
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/receipts') {
+      const after = Number(url.searchParams.get('after') ?? 0), limit = Math.min(500, Number(url.searchParams.get('limit') ?? 200))
+      const rows = db.prepare('SELECT seq, json FROM receipts WHERE seq > ? ORDER BY seq LIMIT ?').all(after, limit) as { seq: number; json: string }[]
+      return send(res, 200, { receipts: rows.map(r => JSON.parse(r.json)), next: rows.at(-1)?.seq ?? after })
+    }
+    if (req.method === 'GET' && url.pathname.startsWith('/v1/audit/')) {
+      const permitted = new Set(neurons.filter(n => n.permit && n.hotkey !== gateway.address).map(n => n.hotkey))
+      let who: string
+      try { who = btVerify(req.headers, new Uint8Array(), { method: 'GET', target: req.url!, self: gateway.address, trustedScheme: hk => (permitted.has(hk) ? 'sr25519' : undefined), nonceStore: auditNonces }) }
+      catch (e) { return send(res, e instanceof AuthError ? 401 : 400, { error: (e as Error).message }) }
+      const id = decodeURIComponent(url.pathname.slice('/v1/audit/'.length))
+      const rows = db.prepare('SELECT miner_hotkey, body FROM audit WHERE request_id = ? AND expires_at >= ?').all(id, Math.floor(Date.now() / 1000)) as { miner_hotkey: string; body: string }[]
+      if (!rows.length) return send(res, 404, { error: 'not_found_or_expired' })
+      console.log(`audit ${id} served to validator ${who.slice(0, 8)}…`)
+      return send(res, 200, { request_id: id, request_body: rows.find(r => r.miner_hotkey === '')?.body, responses: Object.fromEntries(rows.filter(r => r.miner_hotkey).map(r => [r.miner_hotkey, r.body])) })
+    }
+    const key = apiKey(req)
+    if (url.pathname.startsWith('/v1/') && !key) return send(res, 401, { error: 'invalid_api_key' })
+    if (req.method === 'GET' && url.pathname === '/v1/balance') {
+      const b = balance(db, key!.customer_address)
+      return send(res, 200, { customer_address: key!.customer_address, remaining_tao: raoToTao(b.credit_rao), spent_tao: raoToTao(b.spent_rao), deposit_to: billing.address })
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/extract') {
+      if (!allow(key!.id)) return send(res, 429, { error: 'rate_limited' })
+      let payload: any
+      try { payload = JSON.parse((await readBody(req)).toString('utf8')) } catch { return send(res, 400, { error: 'invalid_json' }) }
+      if (typeof payload?.text !== 'string' || !payload.text.trim() || payload.text.length > 32_000) return send(res, 400, { error: 'text must be a non-empty string up to 32000 chars' })
+      const ik = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].slice(0, 200) : undefined
+      if (ik) {
+        const k = `${key!.id}:${ik}`, prior = idem.get(k)
+        if (prior) { const r = await prior.result; return send(res, r.status, { ...(r.body as object), replayed: true }) }
+        const result = handleExtract(key!, { text: payload.text }, ik)
+        idem.set(k, { at: Date.now(), result })
+        result.catch(() => idem.delete(k))
+        const r = await result
+        return send(res, r.status, r.body)
+      }
+      const r = await handleExtract(key!, { text: payload.text })
+      return send(res, r.status, r.body)
+    }
+    send(res, 404, { error: 'not_found' })
+  } catch (e) {
+    console.error(e); send(res, 500, { error: 'internal' })
+  }
+}).listen(cfg.gateway.port, () => console.log(`gateway ${gateway.address} on :${cfg.gateway.port}, netuid ${netuid}, ${miners().length} miners, billing ${billing.address}`))

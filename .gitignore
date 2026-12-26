@@ -18,3 +18,4 @@ __pycache__/
 *.log
 .data/
 phase0/bde_run*.log
+.flux/

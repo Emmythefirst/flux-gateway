@@ -1,0 +1,64 @@
+// Flux configuration. Lives in .flux/config.json (gitignored), written by `flux init`.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+
+export interface FluxConfig {
+  network: 'local' | 'test'
+  ws: string
+  /** Docker image for the local chain. */
+  localImage: string
+  /** Subnet id; filled in by `flux start` after it creates or finds the subnet. */
+  netuid: number | null
+  /**
+   * Secret URIs for each role. On the LOCAL chain these are public dev paths (//FluxOwner …),
+   * worthless anywhere else. For testnet, put real secrets in env vars (FLUX_KEY_<ROLE>), never here.
+   */
+  keys: Record<'ownerCold' | 'ownerHot' | 'validatorCold' | 'validatorHot' | 'minerGoodCold' | 'minerGoodHot' | 'minerBadCold' | 'minerBadHot' | 'customer' | 'billing', string>
+  gateway: { port: number; priceRao: number; minerTimeoutMs: number; auditRetentionSec: number; rateLimit: { capacity: number; refillPerSec: number } }
+  miners: { axonIp: string; goodPort: number; badPort: number }
+  validator: { intervalSec: number; sampleRate: number; crossCheckTolerance: number }
+}
+
+export const fluxHome = (): string => resolve(process.env.FLUX_HOME ?? '.flux')
+export const configPath = (): string => join(fluxHome(), 'config.json')
+export const dbPath = (): string => join(fluxHome(), 'flux.db')
+
+export function defaultConfig(): FluxConfig {
+  return {
+    network: 'local',
+    ws: 'ws://127.0.0.1:9944',
+    localImage: 'ghcr.io/raofoundation/subtensor-localnet:devnet',
+    netuid: null,
+    keys: {
+      ownerCold: '//FluxOwner', ownerHot: '//FluxOwner/hot',
+      validatorCold: '//FluxValidator', validatorHot: '//FluxValidator/hot',
+      minerGoodCold: '//FluxMinerGood', minerGoodHot: '//FluxMinerGood/hot',
+      minerBadCold: '//FluxMinerBad', minerBadHot: '//FluxMinerBad/hot',
+      customer: '//FluxCustomer', billing: '//FluxGatewayBilling',
+    },
+    gateway: { port: 8080, priceRao: 10_000_000, minerTimeoutMs: 5000, auditRetentionSec: 3600, rateLimit: { capacity: 10, refillPerSec: 1 } },
+    // The chain rejects exactly 127.0.0.1 as an axon IP; 127.0.0.2 is still loopback on Linux.
+    miners: { axonIp: '127.0.0.2', goodPort: 8091, badPort: 8092 },
+    validator: { intervalSec: 5, sampleRate: 0.5, crossCheckTolerance: 0.5 },
+  }
+}
+
+export function loadConfig(): FluxConfig {
+  if (!existsSync(configPath())) throw new Error(`no config at ${configPath()}; run \`npm run flux -- init\` first`)
+  const cfg = { ...defaultConfig(), ...JSON.parse(readFileSync(configPath(), 'utf8')) } as FluxConfig
+  for (const role of Object.keys(cfg.keys) as (keyof FluxConfig['keys'])[]) {
+    const env = process.env[`FLUX_KEY_${role.replace(/[A-Z]/g, c => '_' + c).toUpperCase()}`]
+    if (env) cfg.keys[role] = env
+  }
+  if (cfg.network !== 'local' && Object.values(cfg.keys).some(k => k.startsWith('//Flux'))) {
+    throw new Error('dev keys (//Flux…) are for the local chain only; set FLUX_KEY_* env vars for testnet')
+  }
+  return cfg
+}
+
+export function saveConfig(cfg: FluxConfig): void {
+  mkdirSync(fluxHome(), { recursive: true })
+  // Never persist env-provided secrets: only write dev URIs back.
+  const keys = Object.fromEntries(Object.entries(cfg.keys).map(([k, v]) => [k, v.startsWith('//') ? v : defaultConfig().keys[k as keyof FluxConfig['keys']]]))
+  writeFileSync(configPath(), JSON.stringify({ ...cfg, keys }, null, 2) + '\n')
+}

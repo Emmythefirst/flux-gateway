@@ -1,0 +1,21 @@
+{
+  "name": "flux-gateway",
+  "version": "0.1.0",
+  "description": "A gateway for Bittensor subnet owners: sell subnet output, check every answer, receipt every miner call, and reward miners for real work.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22.13" },
+  "bin": { "flux": "bin/flux.mjs" },
+  "scripts": {
+    "flux": "tsx src/cli/flux.ts",
+    "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts",
+    "py:setup": "uv venv .venv --python 3.12 && uv pip install --python .venv/bin/python -r python/requirements.txt"
+  },
+  "dependencies": {
+    "@polkadot/api": "17.0.2",
+    "@polkadot/keyring": "14.0.3",
+    "@polkadot/util": "14.0.3",
+    "@polkadot/util-crypto": "14.0.3",
+    "tsx": "4.23.16"
+  }
+}

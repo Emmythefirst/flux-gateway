@@ -1,0 +1,149 @@
+// Flux validator. Does not blindly trust the gateway:
+//   1. verifies every receipt's gateway signature against the subnet owner hotkey READ FROM CHAIN,
+//      and each miner's signature over its response
+//   2. re-checks a random sample of answers itself (raw bodies from the gateway's audit endpoint,
+//      matched against the hashes in the signed receipts)
+//   3. sends its own hidden test invoices straight to every miner, with known ground truth
+// Then it turns scores into weights and sets them on chain.
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { loadConfig, fluxHome } from '../core/config.ts'
+import { cryptoReady, keyFromUri, sha256Hex, verifySr25519, randomId, canonicalJson } from '../core/crypto.ts'
+import { connect, metagraph, ownerHotkey, send, st, stx, bestBlock, type Neuron } from '../core/chain.ts'
+import { sign as btSign } from '../core/btauth.ts'
+import { verifyReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt } from '../core/receipts.ts'
+import { weightsFromReceipts, crossCheck, type ScoreTally } from '../core/weights.ts'
+import { invoiceChecker } from '../examples/invoice/checker.ts'
+import { generateInvoice } from '../examples/invoice/invoice.ts'
+
+const cfg = loadConfig()
+if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
+const netuid = cfg.netuid
+await cryptoReady()
+const me = keyFromUri(cfg.keys.validatorHot)
+const api = await connect(cfg.ws)
+const gatewayUrl = process.env.FLUX_GATEWAY_URL ?? `http://127.0.0.1:${cfg.gateway.port}`
+const log = (...a: unknown[]) => console.log(...a)
+
+const WINDOW = 500
+let cursor = 0
+const window: Receipt[] = []
+const audited = new Set<string>()
+const hidden = new Map<string, ScoreTally>()
+let gatewayDisagreements = 0
+let rejectedReceipts = 0
+
+async function auditOne(r: Receipt, ours: Receipt[]): Promise<'agree' | 'disagree' | 'unavailable'> {
+  const target = `/v1/audit/${encodeURIComponent(r.request_id)}`
+  const headers = btSign(me, { method: 'GET', target, body: new Uint8Array(), receiver: r.gateway_hotkey })
+  const res = await fetch(gatewayUrl + target, { headers }).catch(() => null)
+  if (!res?.ok) return 'unavailable'
+  const a: any = await res.json()
+  if (sha256Hex(a.request_body ?? '') !== r.request_sha256) return 'disagree'
+  const request = { text: JSON.parse(a.request_body).text }
+  for (const rec of ours) {
+    if (rec.status !== 'ok') continue
+    const body = a.responses?.[rec.miner_hotkey]
+    if (typeof body !== 'string' || sha256Hex(body) !== rec.response_sha256) return 'disagree'
+    let answer: unknown
+    try { answer = JSON.parse(body) } catch { answer = undefined }
+    const mine = answer === undefined ? { pass: false, score: 0 } : invoiceChecker.check(request, answer as any)
+    if (mine.pass !== rec.pass || Math.abs(mine.score - rec.score) > 1e-6) return 'disagree'
+  }
+  return 'agree'
+}
+
+async function hiddenTest(m: Neuron): Promise<{ score: number; reason: string }> {
+  const { request, truth } = generateInvoice(Math.floor(Math.random() * 2 ** 31))
+  const requestId = randomId('hid')
+  const body = Buffer.from(JSON.stringify({ request_id: requestId, text: request.text }))
+  try {
+    const res = await fetch(`http://${m.axon!.ip}:${m.axon!.port}/extract`, { method: 'POST', body, headers: { ...btSign(me, { method: 'POST', target: '/extract', body, receiver: m.hotkey }), 'content-type': 'application/json' }, signal: AbortSignal.timeout(cfg.gateway.minerTimeoutMs) })
+    const raw = Buffer.from(await res.arrayBuffer())
+    if (!res.ok) return { score: 0, reason: `HTTP ${res.status} ${raw.toString('utf8').slice(0, 120)}` }
+    if (!verifySr25519(minerResponseMessage(requestId, sha256Hex(raw), me.address), res.headers.get(MINER_SIGNATURE_HEADER) ?? '', m.hotkey)) return { score: 0, reason: 'response not signed by miner' }
+    const answer = JSON.parse(raw.toString('utf8'))
+    const c = invoiceChecker.check(request, answer)
+    // ground truth is known here, so a consistent but wrong answer also scores below 1
+    if (c.pass && canonicalJson(answer) === canonicalJson(truth)) return { score: 1, reason: 'matches ground truth' }
+    return c.pass ? { score: 0.5, reason: 'passes checks but differs from ground truth' } : { score: 0, reason: c.reason }
+  } catch (e: any) { return { score: 0, reason: e?.name === 'TimeoutError' ? 'timeout' : `unreachable: ${e?.cause?.code ?? e?.message}` } }
+}
+
+async function tick() {
+  const [owner, neurons] = await Promise.all([ownerHotkey(api, netuid), metagraph(api, netuid)])
+  // 1. pull and verify receipts
+  const res = await fetch(`${gatewayUrl}/v1/receipts?after=${cursor}`).catch(() => null)
+  if (res?.ok) {
+    const { receipts, next } = (await res.json()) as { receipts: Receipt[]; next: number }
+    cursor = next
+    for (const r of receipts) {
+      const v = verifyReceipt(r, owner, api.genesisHash.toHex())
+      if (!v.ok || r.netuid !== netuid) { rejectedReceipts++; log(`rejected receipt ${r.request_id}: ${v.why ?? 'wrong netuid'}`); continue }
+      window.push(r)
+    }
+    window.splice(0, Math.max(0, window.length - WINDOW))
+  }
+  // 2. audit a sample of paid requests
+  const byReq = new Map<string, Receipt[]>()
+  for (const r of window) byReq.set(r.request_id, [...(byReq.get(r.request_id) ?? []), r])
+  for (const [id, rs] of byReq) {
+    if (audited.has(id) || !rs[0].paid) continue
+    audited.add(id)
+    if (Math.random() > cfg.validator.sampleRate) continue
+    const verdict = await auditOne(rs[0], rs)
+    if (verdict === 'disagree') gatewayDisagreements++
+    log(`audit ${id}: ${verdict}`)
+  }
+  // 3. hidden tests, one per miner per tick
+  const miners = neurons.filter(n => n.axon && n.hotkey !== owner)
+  for (const m of miners) {
+    const h = await hiddenTest(m)
+    const t = hidden.get(m.hotkey) ?? { sum: 0, n: 0 }
+    hidden.set(m.hotkey, { sum: t.sum + h.score, n: t.n + 1 })
+    log(`hidden test uid ${m.uid}: ${h.score} (${h.reason})`)
+  }
+  // 4. weights from verified receipts ONLY; audits and hidden tests are gates on trusting them
+  const uidOf = new Map(neurons.map(n => [n.hotkey, n.uid]))
+  const { uids, weights, means: receiptMeans } = weightsFromReceipts(window, uidOf, new Set([owner]))
+  const mismatches = crossCheck(receiptMeans, hidden, cfg.validator.crossCheckTolerance ?? 0.5)
+  const trustGateway = gatewayDisagreements === 0 && mismatches.length === 0
+  const scores = Object.fromEntries([...receiptMeans].filter(([hk]) => uidOf.has(hk)).map(([hk, s]) => [uidOf.get(hk), Number(s.toFixed(4))]))
+  const status: any = { at: new Date().toISOString(), netuid, validator: me.address, trustGateway, gatewayDisagreements, crossCheckMismatches: mismatches, rejectedReceipts, verifiedReceipts: window.length, receiptIds: [...new Set(window.map(r => r.request_id))], scores, hidden: Object.fromEntries([...hidden].map(([hk, t]) => [uidOf.get(hk), Number((t.sum / t.n).toFixed(4))])), weights: { uids, weights } }
+  if (!trustGateway) {
+    status.set = `not set: gateway distrusted (${gatewayDisagreements} audit disagreements, ${mismatches.length} hidden-test mismatches)`
+    log(status.set)
+  } else if (!uids.length) {
+    status.set = 'not set: no verified paid receipts yet'
+  } else {
+    const myUid = uidOf.get(me.address)
+    const q = st(api)
+    const [lastUpdate, limit, cr, vkey, block] = await Promise.all([q.lastUpdate(netuid), q.weightsSetRateLimit(netuid), q.commitRevealWeightsEnabled(netuid), q.weightsVersionKey(netuid), bestBlock(api)])
+    const lu = Number(((lastUpdate.toJSON() as number[]) ?? [])[myUid ?? -1] ?? 0)
+    const wait = lu + Number(limit.toString()) - block
+    if (myUid === undefined) status.set = 'validator not registered'
+    else if (wait > 0) status.set = `rate limited: ${wait} blocks to go`
+    else if (cr.isTrue) status.set = setWithPython(uids, weights)
+    else {
+      await send(api, stx(api).setWeights(netuid, uids, weights, vkey), me, 'setWeights')
+      status.set = `set at block ~${block}`
+      status.onChain = (await q.weights(netuid, myUid)).toJSON()
+    }
+    log(`scores ${JSON.stringify(status.scores)} -> weights ${JSON.stringify(status.weights)} (${status.set})`)
+  }
+  writeFileSync(join(fluxHome(), 'validator-status.json'), JSON.stringify(status, null, 2))
+}
+
+/** Commit-reveal path: the chain needs a timelock-encrypted commit, which the official Python SDK builds. */
+function setWithPython(uids: number[], weights: number[]): string {
+  const py = process.env.FLUX_PYTHON ?? '.venv/bin/python'
+  const r = spawnSync(py, ['-I', 'python/set_weights.py', cfg.ws, String(netuid), JSON.stringify(Object.fromEntries(uids.map((u, i) => [u, weights[i] / 65535])))], { encoding: 'utf8', env: { ...process.env, FLUX_VALIDATOR_URI: cfg.keys.validatorHot } })
+  return r.status === 0 ? `committed via Python SDK (commit-reveal on): ${r.stdout.trim().slice(0, 120)}` : `python commit failed: ${(r.stderr || r.error?.message || '').trim().slice(0, 200)}`
+}
+
+log(`validator ${me.address} on netuid ${netuid}, gateway ${gatewayUrl}`)
+for (;;) {
+  await tick().catch(e => log('tick failed:', e.message))
+  await new Promise(r => setTimeout(r, cfg.validator.intervalSec * 1000))
+}
