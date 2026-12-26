@@ -15,6 +15,7 @@ import { sign as btSign } from '../core/btauth.ts'
 import { verifyReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt } from '../core/receipts.ts'
 import { weightsFromReceipts, crossCheck, type ScoreTally } from '../core/weights.ts'
 import { invoiceChecker } from '../examples/invoice/checker.ts'
+import { findGaps, type MinerLogEntry, type GapReport } from '../core/minerlog.ts'
 import { generateInvoice } from '../examples/invoice/invoice.ts'
 
 const cfg = loadConfig()
@@ -31,6 +32,21 @@ const WINDOW = 500
 let cursor = 0
 const window: Receipt[] = []
 const audited = new Set<string>()
+// every verified receipt ever seen (for the withholding check), and each miner's own log
+const published: Pick<Receipt, 'request_id' | 'miner_hotkey' | 'request_sha256'>[] = []
+const minerLogs = new Map<string, { entries: MinerLogEntry[]; cursor: number }>()
+const WITHHOLD_GRACE_MS = 15_000
+
+async function pullMinerLog(m: Neuron): Promise<boolean> {
+  const ml = minerLogs.get(m.hotkey) ?? { entries: [], cursor: 0 }
+  const target = `/log?after=${ml.cursor}`
+  const res = await fetch(`http://${m.axon!.ip}:${m.axon!.port}${target}`, { headers: btSign(me, { method: 'GET', target, body: new Uint8Array(), receiver: m.hotkey }), signal: AbortSignal.timeout(cfg.gateway.minerTimeoutMs) }).catch(() => null)
+  if (!res?.ok) return false
+  const { entries, next } = (await res.json()) as { entries: MinerLogEntry[]; next: number }
+  ml.entries.push(...entries); ml.cursor = next
+  minerLogs.set(m.hotkey, ml)
+  return true
+}
 const hidden = new Map<string, ScoreTally>()
 let gatewayDisagreements = 0
 let rejectedReceipts = 0
@@ -83,6 +99,7 @@ async function tick() {
       const v = verifyReceipt(r, owner, thisChain)
       if (!v.ok || r.netuid !== netuid) { rejectedReceipts++; log(`rejected receipt ${r.request_id}: ${v.why ?? 'wrong netuid'}`); continue }
       window.push(r)
+      published.push({ request_id: r.request_id, miner_hotkey: r.miner_hotkey, request_sha256: r.request_sha256 })
     }
     window.splice(0, Math.max(0, window.length - WINDOW))
   }
@@ -109,11 +126,20 @@ async function tick() {
   const uidOf = new Map(neurons.map(n => [n.hotkey, n.uid]))
   const { uids, weights, means: receiptMeans } = weightsFromReceipts(window, uidOf, new Set([owner]))
   const mismatches = crossCheck(receiptMeans, hidden, cfg.validator.crossCheckTolerance ?? 0.5)
-  const trustGateway = gatewayDisagreements === 0 && mismatches.length === 0
+  // withholding check: calls each miner proves the gateway made vs receipts the gateway published
+  const gaps: (GapReport & { uid: number | undefined })[] = []
+  for (const m of miners) {
+    if (!(await pullMinerLog(m))) continue
+    gaps.push({ ...findGaps(minerLogs.get(m.hotkey)!.entries, published, m.hotkey, owner, Date.now(), WITHHOLD_GRACE_MS), uid: uidOf.get(m.hotkey) })
+  }
+  const withheld = gaps.reduce((n, g) => n + g.missing.length, 0)
+  for (const g of gaps) if (g.missing.length) log(`WITHHOLDING: miner uid ${g.uid} answered ${g.minerCount} gateway calls, gateway published ${g.gatewayCount} receipts; missing ${g.missing.slice(0, 3).join(', ')}`)
+  for (const g of gaps) if (g.forged) log(`miner uid ${g.uid} log has ${g.forged} entries without a valid gateway signature (ignored)`)
+  const trustGateway = gatewayDisagreements === 0 && mismatches.length === 0 && withheld === 0
   const scores = Object.fromEntries([...receiptMeans].filter(([hk]) => uidOf.has(hk)).map(([hk, s]) => [uidOf.get(hk), Number(s.toFixed(4))]))
-  const status: any = { at: new Date().toISOString(), netuid, validator: me.address, trustGateway, gatewayDisagreements, crossCheckMismatches: mismatches, rejectedReceipts, verifiedReceipts: window.length, receiptIds: [...new Set(window.map(r => r.request_id))], scores, hidden: Object.fromEntries([...hidden].map(([hk, t]) => [uidOf.get(hk), Number((t.sum / t.n).toFixed(4))])), weights: { uids, weights } }
+  const status: any = { at: new Date().toISOString(), netuid, validator: me.address, trustGateway, gatewayDisagreements, crossCheckMismatches: mismatches, withholding: gaps.map(g => ({ uid: g.uid, minerCount: g.minerCount, gatewayCount: g.gatewayCount, missing: g.missing, forged: g.forged })), rejectedReceipts, verifiedReceipts: window.length, receiptIds: [...new Set(window.map(r => r.request_id))], scores, hidden: Object.fromEntries([...hidden].map(([hk, t]) => [uidOf.get(hk), Number((t.sum / t.n).toFixed(4))])), weights: { uids, weights } }
   if (!trustGateway) {
-    status.set = `not set: gateway distrusted (${gatewayDisagreements} audit disagreements, ${mismatches.length} hidden-test mismatches)`
+    status.set = `not set: gateway distrusted (${gatewayDisagreements} audit disagreements, ${mismatches.length} hidden-test mismatches, ${withheld} withheld receipts)`
     log(status.set)
   } else if (!uids.length) {
     status.set = 'not set: no verified paid receipts yet'

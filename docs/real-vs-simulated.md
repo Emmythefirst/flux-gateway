@@ -34,10 +34,19 @@ Flux runs against a real subtensor node. Nothing on the chain side is mocked.
 
 ## Still trusted, and what an attacker could still do
 
-- The validator trusts that the gateway publishes every receipt. A gateway could **withhold** the
-  receipts of a miner it dislikes. Hidden tests would still show that miner is good, but because
-  weights come from receipts only, that miner earns nothing until receipts flow again. Detecting
-  withholding (for example by comparing a miner's own signed log with the receipts) is not built yet.
+- **Withholding receipts is detected.** Each miner logs every request it answers, together with
+  the gateway's btauth/1 signature over that request, so a miner cannot invent calls to frame the
+  gateway. The validator fetches each miner's log (btauth/1, permitted validators only), checks
+  every signature against the subnet owner hotkey, and compares the calls with the published
+  receipts. Any call older than 15 seconds without a matching receipt marks the gateway as
+  distrusted, and the validator sets no weights. In the demo the real check runs on the live logs.
+  The *attack* is simulated: the demo removes one receipt from the gateway's list and shows the
+  same check flags it.
+- Still open: a gateway that never calls a miner at all (routes every request to others) leaves
+  no trace in that miner's log. Hidden tests would show the miner is good, but it earns nothing
+  from receipts. A gateway could also sign a failing "timeout" receipt for a call it never made;
+  that drags the miner's receipt score down, and the hidden-test cross-check flags it once the gap
+  exceeds the tolerance (0.5).
 - An owner can pay for its own traffic to steer rewards. That costs real TAO for every paid request,
   and the receipts must still carry real, miner-signed answers that pass the check.
 - The audit endpoint keeps raw request and response bodies for one hour (configurable, or 0 to turn

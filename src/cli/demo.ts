@@ -10,6 +10,8 @@ import { send, st, metagraph, ownerHotkey, bestBlock, raoToTao, chainId, TAO, ty
 import { openDb } from '../core/db.ts'
 import { verifyReceipt, type Receipt } from '../core/receipts.ts'
 import { weightsFromReceipts } from '../core/weights.ts'
+import { findGaps, type MinerLogEntry } from '../core/minerlog.ts'
+import { sign as btSign } from '../core/btauth.ts'
 import { createApiKey } from '../gateway/billing.ts'
 import { generateInvoice } from '../examples/invoice/invoice.ts'
 import { ensureLocalChain, bootstrapLocal } from './bootstrap.ts'
@@ -126,6 +128,21 @@ export async function demo(): Promise<boolean> {
     check(!!set, `validator verified the receipts and set weights at block ${set ? Number(((await q.lastUpdate(netuid)).toJSON() as number[])[vUid]) : '-'} (after the paid request)`)
     const audit = existsSync(join(fluxHome(), 'logs', 'validator.log')) && readFileSync(join(fluxHome(), 'logs', 'validator.log'), 'utf8').includes(`audit ${out.request_id}: agree`)
     check(audit && set?.trustGateway === true && set?.rejectedReceipts === 0, `validator re-checked this answer itself (audit: agree), hidden tests agree with the receipts, 0 receipts rejected`)
+    // withholding check: each miner's own signed log vs the receipts the gateway published
+    const logs = await until(async () => {
+      const s = readStatus()
+      const w = s?.withholding as { uid: number; minerCount: number; gatewayCount: number; missing: string[] }[] | undefined
+      return w && w.length === 2 && w.every(g => g.minerCount >= 2) ? w : undefined
+    }, 90_000, 1000)
+    check(!!logs && logs.every(g => g.missing.length === 0 && g.gatewayCount === g.minerCount), `validator compared each miner's own log with the gateway's receipts: ${logs ? logs.map(g => `uid ${g.uid} answered ${g.minerCount} gateway calls, ${g.gatewayCount} receipts`).join('; ') : 'no data'}; no gap`)
+    const receiptsNow: Receipt[] = ((await fetch(`${gw}/v1/receipts?after=0&limit=500`).then(r => r.json())) as any).receipts
+    const vali = keyFromUri(cfg.keys.validatorHot)
+    const goodNeuron = neurons.find(n => n.uid === goodUid)!
+    const target = '/log?after=0'
+    const goodLog = (await fetch(`http://${goodNeuron.axon!.ip}:${goodNeuron.axon!.port}${target}`, { headers: btSign(vali, { method: 'GET', target, body: new Uint8Array(), receiver: goodNeuron.hotkey }) }).then(r => r.json()) as any).entries as MinerLogEntry[]
+    const dropped = receiptsNow.filter(r => !(r.request_id === out.request_id && r.miner_hotkey === goodNeuron.hotkey))
+    const gap = findGaps(goodLog, dropped, goodNeuron.hotkey, owner, Date.now(), 0)
+    check(gap.missing.length === 1 && gap.missing[0] === out.request_id, `SIMULATED withholding: with the good miner's receipt for ${out.request_id} removed from the gateway's list, the same check flags it (miner ${gap.minerCount} calls, gateway ${gap.gatewayCount} receipts, missing ${gap.missing.join(', ')})`)
     // independent recomputation: all receipts the gateway published, verified here, -> expected weights
     const all: Receipt[] = ((await fetch(`${gw}/v1/receipts?after=0&limit=500`).then(r => r.json())) as any).receipts
     const ok = all.filter(r => verifyReceipt(r, owner, genesis).ok)

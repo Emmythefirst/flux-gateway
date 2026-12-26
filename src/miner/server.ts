@@ -3,13 +3,20 @@
 //   bad:  deliberately drops the last line item but still reports the original total
 // Accepts only btauth/1 requests from the subnet owner's gateway hotkey or a permitted validator,
 // both read from the chain, and signs every response with its own hotkey.
+// Keeps its own log of every request it answered (with the caller's signature), served only to
+// permitted validators so they can catch a gateway that withholds receipts.
+//   POST /extract   the task
+//   GET  /log?after=<seq>   this miner's log (btauth/1 from a permitted validator)
 import { createServer, type IncomingMessage } from 'node:http'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { u8aToHex } from '@polkadot/util'
-import { loadConfig } from '../core/config.ts'
+import { loadConfig, fluxHome } from '../core/config.ts'
 import { cryptoReady, keyFromUri, sha256Hex } from '../core/crypto.ts'
 import { connect, metagraph, ownerHotkey } from '../core/chain.ts'
 import { AuthError, NonceStore, verify } from '../core/btauth.ts'
 import { minerResponseMessage, MINER_SIGNATURE_HEADER } from '../core/receipts.ts'
+import type { MinerLogEntry } from '../core/minerlog.ts'
 import { parseInvoice, type Invoice } from '../examples/invoice/invoice.ts'
 
 const mode = process.argv[2] as 'good' | 'bad'
@@ -24,13 +31,26 @@ const port = mode === 'good' ? cfg.miners.goodPort : cfg.miners.badPort
 const api = await connect(cfg.ws)
 
 let trusted = new Set<string>()
+let validators = new Set<string>()
 async function refreshTrusted() {
   const owner = await ownerHotkey(api, netuid)
-  const vals = (await metagraph(api, netuid)).filter(n => n.permit).map(n => n.hotkey)
+  const vals = (await metagraph(api, netuid)).filter(n => n.permit && n.hotkey !== owner).map(n => n.hotkey)
   trusted = new Set([owner, ...vals])
+  validators = new Set(vals)
 }
 await refreshTrusted()
 setInterval(() => refreshTrusted().catch(e => console.error('refresh failed', e.message)), 30_000).unref()
+
+// ---- this miner's own log (append-only JSONL, survives restarts) ----
+const logFile = join(fluxHome(), `miner-${mode}-${me.address.slice(0, 8)}.jsonl`)
+const log: MinerLogEntry[] = existsSync(logFile) ? readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)) : []
+const MAX_LOG = 20_000
+function record(e: Omit<MinerLogEntry, 'seq'>) {
+  const entry = { seq: (log.at(-1)?.seq ?? 0) + 1, ...e }
+  log.push(entry)
+  if (log.length > MAX_LOG) log.splice(0, log.length - MAX_LOG)
+  appendFileSync(logFile, JSON.stringify(entry) + '\n')
+}
 
 function extract(text: string): Invoice {
   const inv = parseInvoice(text)
@@ -43,15 +63,25 @@ const readBody = (req: IncomingMessage, limit = 64 * 1024) => new Promise<Buffer
   req.on('data', (c: Buffer) => { n += c.length; if (n > limit) { rej(new Error('body too large')); req.destroy() } else chunks.push(c) })
   req.on('end', () => res(Buffer.concat(chunks))); req.on('error', rej)
 })
+const lower = (h: IncomingMessage['headers'], k: string) => { const v = h[k]; return Array.isArray(v) ? v[0] : (v ?? '') }
 
 const nonces = new NonceStore()
 createServer(async (req, res) => {
   try {
-    if (req.method !== 'POST' || req.url !== '/extract') { res.writeHead(404).end(); return }
+    const url = new URL(req.url ?? '/', 'http://x')
+    if (req.method === 'GET' && url.pathname === '/log') {
+      try { verify(req.headers, new Uint8Array(), { method: 'GET', target: req.url!, self: me.address, trustedScheme: hk => (validators.has(hk) ? 'sr25519' : undefined), nonceStore: nonces }) }
+      catch (e) { res.writeHead(e instanceof AuthError ? 401 : 400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: (e as Error).message })); return }
+      const after = Number(url.searchParams.get('after') ?? 0)
+      const entries = log.filter(e => e.seq > after).slice(0, 1000)
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ miner: me.address, entries, next: entries.at(-1)?.seq ?? after }))
+      return
+    }
+    if (req.method !== 'POST' || url.pathname !== '/extract') { res.writeHead(404).end(); return }
     const body = await readBody(req)
     let caller: string
     try {
-      caller = verify(req.headers, body, { method: 'POST', target: req.url, self: me.address, trustedScheme: hk => (trusted.has(hk) ? 'sr25519' : undefined), nonceStore: nonces })
+      caller = verify(req.headers, body, { method: 'POST', target: req.url!, self: me.address, trustedScheme: hk => (trusted.has(hk) ? 'sr25519' : undefined), nonceStore: nonces })
     } catch (e) {
       console.log(`rejected request: ${(e as Error).message}`)
       res.writeHead(e instanceof AuthError ? 401 : 400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: (e as Error).message }))
@@ -60,10 +90,12 @@ createServer(async (req, res) => {
     const { request_id, text } = JSON.parse(body.toString('utf8'))
     if (typeof request_id !== 'string' || typeof text !== 'string') { res.writeHead(400).end(); return }
     const out = Buffer.from(JSON.stringify(extract(text)))
-    const sig = u8aToHex(me.sign(minerResponseMessage(request_id, sha256Hex(out), caller)))
+    const responseSha = sha256Hex(out)
+    const sig = u8aToHex(me.sign(minerResponseMessage(request_id, responseSha, caller)))
+    record({ request_id, caller, miner: me.address, method: 'POST', target: req.url!, nonce: lower(req.headers, 'x-bittensor-nonce'), request_sha256: sha256Hex(body), request_signature: lower(req.headers, 'x-bittensor-signature'), response_sha256: responseSha, at: Date.now() })
     res.writeHead(200, { 'content-type': 'application/json', [MINER_SIGNATURE_HEADER]: sig }).end(out)
     console.log(`answered ${request_id} for ${caller.slice(0, 8)}… (${mode})`)
   } catch (e) {
     res.writeHead(500).end(); console.error(e)
   }
-}).listen(port, '0.0.0.0', () => console.log(`${mode} miner ${me.address} on :${port}, trusting ${trusted.size} caller hotkeys`))
+}).listen(port, '0.0.0.0', () => console.log(`${mode} miner ${me.address} on :${port}, trusting ${trusted.size} caller hotkeys, ${log.length} log entries`))

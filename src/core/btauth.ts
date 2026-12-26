@@ -26,7 +26,9 @@ export interface PayloadInput {
   method: string
   /** Request target exactly as sent on the wire: percent-encoded path plus ?query. */
   target: string
-  body: Uint8Array
+  /** The raw body, or bodySha256 when only its hash is kept (e.g. a miner's log). */
+  body?: Uint8Array
+  bodySha256?: string
   /** Unix nanoseconds as a decimal string. Never a JS number: it exceeds MAX_SAFE_INTEGER. */
   nonce: string
   sender: string
@@ -35,7 +37,13 @@ export interface PayloadInput {
 
 /** The eight signed lines, joined by \n with no trailing newline. */
 export function buildPayload(p: PayloadInput): Uint8Array {
-  return stringToU8a(['btauth/1', p.scheme, p.method.toUpperCase(), p.target, sha256Hex(p.body), p.nonce, p.sender, p.receiver ?? '-'].join('\n'))
+  const bodyHash = p.bodySha256 ?? sha256Hex(p.body ?? new Uint8Array())
+  return stringToU8a(['btauth/1', p.scheme, p.method.toUpperCase(), p.target, bodyHash, p.nonce, p.sender, p.receiver ?? '-'].join('\n'))
+}
+
+/** Check a btauth/1 signature from stored fields only (no freshness or replay checks): used to audit logs. */
+export function verifyStoredSignature(e: { method: string; target: string; bodySha256: string; nonce: string; sender: string; receiver: string; signature: string }): boolean {
+  return verifySr25519(buildPayload({ scheme: 'sr25519', method: e.method, target: e.target, bodySha256: e.bodySha256, nonce: e.nonce, sender: e.sender, receiver: e.receiver }), e.signature, e.sender)
 }
 
 let lastNonce = 0n
