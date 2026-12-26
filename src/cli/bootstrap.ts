@@ -12,9 +12,14 @@ export async function ensureLocalChain(cfg: FluxConfig, log: (s: string) => void
   log(`starting a ${fresh ? 'fresh ' : ''}local chain (${cfg.localImage}) in Docker…`)
   try { execFileSync('docker', ['rm', '-f', 'flux_local_chain'], { stdio: 'ignore' }) } catch { /* none */ }
   execFileSync('docker', ['run', '-d', '--rm', '--name', 'flux_local_chain', '-p', '9944:9944', '-p', '9945:9945', cfg.localImage], { stdio: 'ignore' })
-  for (let i = 0; i < 60; i++) {
-    await new Promise(r => setTimeout(r, 2000))
-    try { return await connect(cfg.ws, 3_000) } catch { /* still booting */ }
+  // Probe the node's HTTP JSON-RPC until it answers, then open the WebSocket once. Connecting
+  // while it boots makes the websocket client log a stream of "disconnected" lines.
+  const http = cfg.ws.replace(/^ws/, 'http')
+  for (let i = 0; i < 240; i++) {
+    await new Promise(r => setTimeout(r, 500))
+    const ok = await fetch(http, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: 1, jsonrpc: '2.0', method: 'chain_getHeader', params: [] }), signal: AbortSignal.timeout(2000) })
+      .then(async r => r.ok && Number(((await r.json()) as any)?.result?.number ?? 0) > 0).catch(() => false)
+    if (ok) return connect(cfg.ws, 10_000)
   }
   throw new Error('local chain did not come up in 120 s; check `docker logs flux_local_chain`')
 }
