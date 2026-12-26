@@ -1,0 +1,42 @@
+2026-12-26 13:14:32          API-WS: disconnected from ws://127.0.0.1:9944: 1006:: Abnormal Closure
+2026-12-26 13:14:34          API-WS: disconnected from ws://127.0.0.1:9944: 1006:: Abnormal Closure
+2026-12-26 13:14:37          API-WS: disconnected from ws://127.0.0.1:9944: 1006:: Abnormal Closure
+2026-12-26 13:14:39          API-WS: disconnected from ws://127.0.0.1:9944: 1006:: Abnormal Closure
+2026-12-26 13:14:42          API-WS: disconnected from ws://127.0.0.1:9944: 1006:: Abnormal Closure
+2026-12-26 13:14:44          API-WS: disconnected from ws://127.0.0.1:9944: 1006:: Abnormal Closure
+2026-12-26 13:14:47          API-WS: disconnected from ws://127.0.0.1:9944: 1006:: Abnormal Closure
+2026-12-26 13:14:49          API-WS: disconnected from ws://127.0.0.1:9944: 1006:: Abnormal Closure
+2026-12-26 13:14:52          API-WS: disconnected from ws://127.0.0.1:9944: 1006:: Abnormal Closure
+12:14:55 connected Bittensor spec 602 block 9
+12:14:55 b: funded owner/validator/miners/customer from Alice
+12:14:56 b: registerNetwork ok -> netuid 2 lock cost rao 1000000000000 events Withdraw,RegistrationAllowed,MaxAllowedUidsSet,MaxAllowedValidatorsSet,MinAllowedWeightSet,ImmunityPeriodSet,NewAccount,Endowed,Transfer,SubnetOwnerHotkeySet,NetworkAdded,Deposit,Deposit,TransactionFeePaid,ExtrinsicSuccess
+12:14:56 b: StartCallDelay 0 blocks; waiting
+12:14:56 b: startCall ok
+12:14:56 b: burnedRegister validator ok (burn 998076443 rao)
+12:14:57 b: burnedRegister minerGood ok (burn 1255157298 rao)
+12:14:57 b: burnedRegister minerBad ok (burn 1578456094 rao)
+12:14:57 b: UIDs {"owner":0,"validator":1,"good":2,"bad":3} SubnetworkN 4
+12:14:58 b: serveAxon ok; good miner axon on chain: {"block":16,"version":1,"ip":2130706434,"port":8091,"ipType":4,"protocol":0,"placeholder1":0,"placeholder2":0}
+12:14:58 b: validator staked 1000 TAO; waiting for an epoch to recompute validator permits (tempo 10 blocks)
+12:14:59 b: validator permit = true
+12:14:59 d: commitRevealWeightsEnabled true WeightsSetRateLimit 100 versionKey 0 revealPeriodEpochs 1 drand lastStoredRound 0
+2026-12-26 13:14:59        RPC-CORE: submitAndWatchExtrinsic(extrinsic: Extrinsic): ExtrinsicStatus:: 1010: Invalid Transaction: Custom error: 255
+2026-12-26 13:14:59        RPC-CORE: submitAndWatchExtrinsic(extrinsic: Extrinsic): ExtrinsicStatus:: 1010: Invalid Transaction: Custom error: 255
+12:14:59 d: plain setWeights with CR on -> setWeights(CR on): 1010: Invalid Transaction: Custom error: 255 (expected: CommitRevealEnabled)
+12:14:59 d: AdminFreezeWindow 10 >= tempo -> sudo sets it to 0 (localnet only)
+12:15:00 d: owner disabled commit-reveal
+12:15:00 d: validator LastUpdate 13 (set at registration) -> first setWeights allowed at block 113 ; now 25
+12:15:28 d: setWeights ok, events WeightsSet
+12:15:28 d: read back Weights[netuid][validatorUid] = [[2,65535],[3,6553]]
+2026-12-26 13:15:28        RPC-CORE: submitAndWatchExtrinsic(extrinsic: Extrinsic): ExtrinsicStatus:: 1010: Invalid Transaction: Custom error: 6
+2026-12-26 13:15:28        RPC-CORE: submitAndWatchExtrinsic(extrinsic: Extrinsic): ExtrinsicStatus:: 1010: Invalid Transaction: Custom error: 6
+12:15:28 d: immediate 2nd setWeights -> setWeights again: 1010: Invalid Transaction: Custom error: 6 (rate limit 100 blocks)
+12:15:28 d: waiting until 216 to clear the rate limit (block now 116 )
+12:15:59 d: setWeights after rate limit ok; Weights row now [[2,65535],[3,0]]
+12:16:03 d: Incentive after epoch: [0,0,65535,0]
+12:16:03 e: customer sent 5 TAO (in block); waiting for finality…
+12:16:05 e: DEPOSIT detected at finalized #230 from 5DPp7UHo… amount 5 TAO id=0x652d44f272fe…
+12:16:05 e: detected 2.1s after submit; gateway balance delta 5 TAO; deposits recorded 1
+12:16:05 e: re-scan of same block produced 0 new credits (expected 0)
+
+SUMMARY {"netuid":2,"uids":{"owner":0,"validator":1,"good":2,"bad":3},"commitRevealDefault":"true","weightsSetRateLimit":"100","weightsRow":[[2,65535],[3,6553]],"deposits":1}

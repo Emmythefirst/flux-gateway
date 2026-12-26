@@ -1,0 +1,11 @@
+PASS  sha256(body) matches vector
+PASS  //Alice sr25519 address
+PASS  //Bob sr25519 address
+PASS  //Alice ed25519 address
+PASS  ed25519 signature byte-exact vs golden
+PASS  sr25519 sign+verify round trip
+PASS  tampered body rejected
+PASS  other path rejected
+PASS  wrong receiver rejected
+PASS  stale nonce rejected
+PASS  scheme pinning (header says ed25519)

@@ -1,0 +1,20 @@
+# Local-only session notes: NEVER commit
+progress.md
+
+# Secrets / wallets
+.env
+.env.*
+*.mnemonic
+wallets/
+.bittensor/
+**/coldkey*
+**/hotkey*
+
+# Build / deps
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.log
+.data/
+phase0/bde_run*.log
