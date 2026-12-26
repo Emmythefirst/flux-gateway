@@ -1,0 +1,98 @@
+# Testnet plan: one run with commit-reveal on
+
+Goal: run the five-step loop once on the public Bittensor **testnet**, with commit-reveal **on**
+(the default), and see the good miner's weight revealed by the chain. Never mainnet, never real TAO.
+
+Live values read from testnet on 26 Dec 2026 (runtime spec 602, the same as the local image):
+
+| Item | Value |
+|---|---|
+| WebSocket endpoint | `wss://test.finney.opentensor.ai:443` (btcli network name `test`) |
+| Subnet registration (lock) cost | 1 TAO (it changes; check right before registering) |
+| Neuron registration (burn) | 0.0005 TAO each |
+| Start-call delay | 0 blocks |
+| Commit-reveal on a subnet | on, reveal period 1 epoch |
+| Tempo | 99 blocks, about 20 minutes at 12 s per block |
+| Weights rate limit | 100 blocks, about 20 minutes |
+| Admin freeze window | 10 blocks (owners can change hyperparameters, unlike on localnet) |
+| Drand pulses | advancing (4 rounds in 9 s), so timelocked commits can reveal |
+| Faucet | none |
+
+## 1. Getting testnet TAO
+
+There is no testnet faucet. Test TAO is handed out by people in the Bittensor community Discord.
+
+1. Make a testnet-only wallet. It must never hold real TAO, and it is never used on mainnet:
+   ```bash
+   npm run py:setup                         # once, installs btcli 11.3.17 into .venv
+   .venv/bin/btcli wallet create -w flux-testnet-owner -H default --type standard --crypto-type sr25519
+   ```
+   btcli prints the mnemonics. Write them down offline. Never paste them into chat, an issue, a
+   commit or the Discord.
+2. Get the **coldkey address** (public, safe to share):
+   ```bash
+   .venv/bin/btcli wallet show -w flux-testnet-owner -n test
+   ```
+3. Join the Bittensor community Discord and post in the testnet TAO request thread that the
+   official guide links to (https://discord.com/channels/799672011265015819/1107738550373454028/threads/1331693251589312553,
+   from https://guides.learnbittensor.org/evm-tutorials/evm-testnet-with-metamask-wallet). If that
+   thread is closed, follow the pinned testnet-TAO post in the server's FAQ channel.
+4. What to post: one short message with your coldkey address, the amount (**20 test TAO**), and what
+   it's for, e.g. "Building Flux (subnet gateway) for the 2026 Bittensor Global Hackathon, Track 2.
+   Need 20 testnet TAO to register a test subnet with 2 miners and 1 validator: <address>".
+   The hackathon organisers on HackQuest are a second place to ask.
+5. **Safety:** anyone who DMs you offering TAO or "support" is an impostor. Share only the address.
+   No one legitimate needs your mnemonic or a payment.
+6. Check that it arrived: `.venv/bin/btcli wallet balance -w flux-testnet-owner -n test`
+
+### Why 20 TAO
+
+| Use | TAO |
+|---|---|
+| Subnet lock (refunded if the subnet is dissolved) | 1, can rise if others just registered |
+| 3 neuron registrations | 0.0015 |
+| Validator stake (enough for a permit on a tiny subnet) | 2 |
+| Customer deposit for the demo | 1 |
+| Transaction fees | under 0.1 |
+| Buffer for a higher lock cost or a second attempt | about 15 |
+
+## 2. What must be built first
+
+| Piece | Why |
+|---|---|
+| `flux testnet-setup` | The local bootstrap uses sudo (`//Alice`), which testnet doesn't have. Testnet setup is owner-signed only: fund the role keys from the owner coldkey, register the subnet, `start_call`, register 3 neurons, serve the 2 miner axons, stake the validator. It must be idempotent, so a failed step can simply be rerun. |
+| Keys from env | Each role is a separate btcli key. Mnemonics go in a local `.env.testnet` (gitignored, `chmod 600`), loaded as `FLUX_KEY_*`. Flux already refuses `//Flux…` dev keys off localnet. |
+| Commit-reveal path | The validator already calls `python/set_weights.py` (official SDK, timelock commit) when commit-reveal is on. It has only been tried on localnet, where drand stalled. |
+| Public RPC budget | Public endpoints allow about 1 request per second per IP. The metagraph refresh, deposit scanner and validator must batch reads and slow their polling (for example a 60 s metagraph refresh). |
+| Testnet demo mode | Timeouts in hours rather than minutes, and step 5 waits for the *revealed* weights. |
+
+Miner axons: the gateway, miners and validator all run on this one machine, so the miners register
+`127.0.0.2`. The chain allows that and it is reachable locally. That is a known limitation of this
+run (other validators couldn't reach these miners), and it will be labelled that way.
+
+## 3. The run (about 1.5–2 hours, mostly waiting on chain timing)
+
+| Time | Step |
+|---|---|
+| 0:00 | `flux testnet-setup`: subnet, start_call, 3 neurons, axons, validator stake. Check that commit-reveal is **on**. |
+| 0:05 | Start the miners, gateway and validator against testnet. |
+| 0:05 | Customer deposits 1 test TAO. The gateway credits it after finality (about 12–24 s). |
+| 0:06 | Paid request: both miners called, bad answer rejected, good answer returned, 0.01 TAO charged, duplicate not charged. |
+| ~0:20 | First weights allowed (100 blocks after registration). The validator commits through the Python SDK, and the chain stores a **timelocked commit**, not plaintext weights. |
+| ~0:20–1:00 | Reveal: the chain decrypts the commit once the drand round for the reveal epoch arrives (1 epoch, about 20 min, aligned to the tempo). |
+| after reveal | Read `Weights[netuid][validator]` = `[[good, 65535], [bad, 0]]`, matching the weights recomputed from verified receipts. |
+| next epoch | Incentive: good miner > bad miner. |
+
+Pass criteria are the same as `flux demo`, plus three more:
+- a timelocked commit is seen on chain before the reveal
+- plain `set_weights` is refused while commit-reveal is on
+- the revealed weights equal the weights computed from the receipts
+
+## 4. Risks
+
+- The subnet lock cost or rate limit (network registration rate limit 720 blocks) blocks
+  registration. Check the cost first. If needed, wait, or reuse the subnet on the next run.
+- The public RPC rate-limits our polling. Back off, or run a lite node (free, but slow to sync on
+  this connection).
+- The reveal doesn't happen. Check that `drand.lastStoredRound` advances and that the commit is in
+  `TimelockedWeightCommits`, then compare with what the Python SDK expects.
