@@ -234,4 +234,6 @@ createServer(async (req, res) => {
   } catch (e) {
     console.error(e); send(res, 500, { error: 'internal' })
   }
-}).listen(cfg.gateway.port, () => console.log(`gateway ${gateway.address} on :${cfg.gateway.port}, netuid ${netuid}, ${miners().length} miners, billing ${billing.address}`))
+// IPv4 bind: WSL forwards Windows' 127.0.0.1 only to IPv4 listeners (a dual-stack '::' listener is
+// reachable from Windows only as localhost/::1). The gateway is a public service, so all interfaces.
+}).listen(cfg.gateway.port, '0.0.0.0', () => console.log(`gateway ${gateway.address} on :${cfg.gateway.port}, netuid ${netuid}, ${miners().length} miners, billing ${billing.address}`))

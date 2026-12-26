@@ -18,7 +18,7 @@ local chain image.
 
 ```bash
 npm install
-npm run flux -- start        # local chain, subnet, 2 miners, gateway, validator; dashboard at http://127.0.0.1:8080/
+npm run flux -- start        # local chain, subnet, 2 miners, gateway, validator; dashboard at http://localhost:8080/
 npm run flux -- request      # in a second terminal: send a real invoice and watch it on the dashboard
 ```
 
