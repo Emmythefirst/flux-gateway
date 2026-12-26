@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { u8aToHex } from '@polkadot/util'
 import { loadConfig, fluxHome } from '../core/config.ts'
 import { cryptoReady, keyFromUri, sha256Hex } from '../core/crypto.ts'
-import { connect, metagraph, ownerHotkey } from '../core/chain.ts'
+import { connect, metagraph, ownerHotkey, chainId } from '../core/chain.ts'
 import { AuthError, NonceStore, verify } from '../core/btauth.ts'
 import { minerResponseMessage, MINER_SIGNATURE_HEADER } from '../core/receipts.ts'
 import type { MinerLogEntry } from '../core/minerlog.ts'
@@ -42,7 +42,9 @@ await refreshTrusted()
 setInterval(() => refreshTrusted().catch(e => console.error('refresh failed', e.message)), 30_000).unref()
 
 // ---- this miner's own log (append-only JSONL, survives restarts) ----
-const logFile = join(fluxHome(), `miner-${mode}-${me.address.slice(0, 8)}.jsonl`)
+// one log per CHAIN INSTANCE: a restarted local chain is a new chain, and calls made on an old one
+// must never be compared with this chain's receipts (that looked like withholding; found via the dashboard)
+const logFile = join(fluxHome(), `miner-${mode}-${me.address.slice(0, 8)}-${sha256Hex(await chainId(api)).slice(0, 12)}.jsonl`)
 const log: MinerLogEntry[] = existsSync(logFile) ? readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)) : []
 const MAX_LOG = 20_000
 function record(e: Omit<MinerLogEntry, 'seq'>) {

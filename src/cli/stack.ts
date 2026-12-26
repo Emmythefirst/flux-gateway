@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { createWriteStream, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { fluxHome } from '../core/config.ts'
+import { buildDashboard } from '../../scripts/build-dashboard.mjs'
 
 export interface Stack { stop(): Promise<void>; procs: { name: string; proc: ChildProcess }[] }
 
@@ -25,6 +26,7 @@ export async function startServices(mode: 'console' | 'files', color: Record<str
     procs.push({ name, proc })
   }
   const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+  await buildDashboard() // served by the gateway at /
   if (local) run('oracle', 'src/oracle/feeder.ts', []) // simulated price, local chain only
   run('miner:good', 'src/miner/server.ts', ['good'])
   run('miner:bad', 'src/miner/server.ts', ['bad'])

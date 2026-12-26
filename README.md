@@ -32,7 +32,7 @@ npm run flux -- demo --gamma   # the same loop, paid with gamma by a customer us
 npm run flux -- demo --commit-reveal   # any demo with commit-reveal ON (needs live drand; CI runs this)
 npm run flux -- demo --hosted          # Flux as a VALIDATOR'S service on a subnet another team owns
 npm test                  # unit tests (run `npm run py:setup` first for the Python interop tests)
-npm run flux -- start     # or: keep the whole stack running for your own requests
+npm run flux -- start     # or: keep the whole stack running; dashboard at http://127.0.0.1:8080/
 ```
 
 Notes:

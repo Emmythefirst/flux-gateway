@@ -72,7 +72,7 @@ async function start() {
   const stack = await startServices('console', { 'miner:good': c.green, 'miner:bad': c.red, gateway: c.cyan, validator: c.yellow }, cfg.network === 'local')
   const stop = async () => { await stack.stop(); process.exit(0) }
   process.on('SIGINT', stop); process.on('SIGTERM', stop)
-  say(c.bold(`\nFlux is running on netuid ${cfg.netuid}. Ctrl-C stops everything.\n`))
+  say(c.bold(`\nFlux is running on netuid ${cfg.netuid}. Dashboard: http://127.0.0.1:${cfg.gateway.port}/   (Ctrl-C stops everything)\n`))
 }
 
 async function key(addr: string) {

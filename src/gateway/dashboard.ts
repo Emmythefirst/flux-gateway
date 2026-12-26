@@ -1,0 +1,130 @@
+// Data for the dashboard: one snapshot from the gateway's database plus a few chain reads.
+// Customer accounts are shown truncated; no request or response bodies are included.
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import type { DB } from '../core/db.ts'
+import type { Api, Neuron } from '../core/chain.ts'
+import { st, bestBlock } from '../core/chain.ts'
+import type { Receipt } from '../core/receipts.ts'
+import { fluxHome } from '../core/config.ts'
+
+export interface DashboardContext {
+  db: DB
+  api: Api
+  netuid: number
+  serviceHotkey: string
+  role: 'owner' | 'validator'
+  checker: string
+  priceRao: number
+  priceGamma: number
+  neurons: () => Neuron[]
+  miners: () => Neuron[]
+}
+
+const short = (s: string) => (s.length > 14 ? `${s.slice(0, 6)}…${s.slice(-4)}` : s)
+
+export function dashboardSnapshot(ctx: DashboardContext) {
+  let cache: { at: number; value: unknown } | undefined
+  return async () => {
+    if (cache && Date.now() - cache.at < 4000) return cache.value
+    const value = await build(ctx)
+    cache = { at: Date.now(), value }
+    return value
+  }
+}
+
+async function build(ctx: DashboardContext) {
+  const { db, api, netuid } = ctx
+  const q = st(api)
+  const unitOf = (keyId: string): 'gamma' | 'tao' => {
+    if (keyId.startsWith('hk:')) return 'gamma'
+    const row = db.prepare('SELECT customer_address FROM api_keys WHERE id = ?').get(keyId) as { customer_address: string } | undefined
+    return row?.customer_address.startsWith('gamma:') ? 'gamma' : 'tao'
+  }
+
+  // requests and their receipts
+  const reqRows = db.prepare('SELECT request_id, key_id, status, charged_rao, created_at FROM requests ORDER BY created_at DESC LIMIT 30').all() as { request_id: string; key_id: string; status: string; charged_rao: number; created_at: string }[]
+  const receiptsFor = (id: string) => (db.prepare('SELECT json FROM receipts WHERE request_id = ? ORDER BY seq').all(id) as { json: string }[]).map(r => JSON.parse(r.json) as Receipt)
+  const requests = reqRows.map(r => {
+    const rs = receiptsFor(r.request_id)
+    const unit = unitOf(r.key_id)
+    return {
+      id: r.request_id, at: r.created_at, answered: r.status === 'answered', unit, charged: r.charged_rao / 1e9,
+      calls: rs.map(x => ({ uid: x.miner_uid, pass: x.pass, score: x.score, reason: x.reason, latencyMs: x.latency_ms, status: x.status, chosen: x.chosen })),
+    }
+  })
+
+  // totals
+  const t = db.prepare("SELECT COUNT(*) AS n, SUM(status = 'answered') AS answered FROM requests").get() as { n: number; answered: number | null }
+  const revenue = { tao: 0, gamma: 0 }
+  for (const r of db.prepare('SELECT key_id, charged_rao FROM requests WHERE charged_rao > 0').all() as { key_id: string; charged_rao: number }[]) revenue[unitOf(r.key_id)] += r.charged_rao / 1e9
+
+  // per-miner from every receipt
+  const all = (db.prepare('SELECT json FROM receipts').all() as { json: string }[]).map(r => JSON.parse(r.json) as Receipt)
+  const neurons = ctx.neurons()
+  const block = await bestBlock(api)
+  const permits = neurons.filter(n => n.permit && n.hotkey !== ctx.serviceHotkey)
+  const rows = await Promise.all(permits.map(async v => ({ uid: v.uid, row: (await q.weights(netuid, v.uid)).toJSON() as [number, number][] })))
+  const weightsFrom = rows.find(r => r.row.length) // the validator that has set weights
+  const weightSum = weightsFrom ? weightsFrom.row.reduce((a, [, w]) => a + w, 0) : 0
+  const incentive = ((await q.incentive(netuid)).toJSON() ?? []) as number[]
+  const incentiveSum = incentive.reduce((a, b) => a + b, 0)
+  const miners = ctx.miners().map(m => {
+    const mine = all.filter(r => r.miner_hotkey === m.hotkey)
+    const paid = mine.filter(r => r.paid)
+    const w = weightsFrom?.row.find(([u]) => u === m.uid)?.[1] ?? 0
+    // only rejections on PAID requests: when no miner could answer (e.g. not an invoice), nobody was wrong
+    const lastFail = [...mine].reverse().find(r => !r.pass && r.paid)
+    return {
+      uid: m.uid, hotkey: short(m.hotkey), calls: mine.length, passes: mine.filter(r => r.pass).length,
+      score: paid.length ? paid.reduce((a, r) => a + (r.pass ? r.score : 0), 0) / paid.length : null,
+      latencyMs: mine.length ? Math.round(mine.reduce((a, r) => a + r.latency_ms, 0) / mine.length) : null,
+      weight: weightSum ? w / weightSum : null,
+      incentive: incentiveSum ? (incentive[m.uid] ?? 0) / incentiveSum : null,
+      lastFailure: lastFail?.reason ?? null,
+    }
+  })
+  const answers = all.length, passing = all.filter(r => r.pass).length
+
+  // customers (truncated)
+  const customers = (db.prepare('SELECT customer_address, credit_rao, spent_rao FROM accounts ORDER BY spent_rao DESC, credit_rao DESC LIMIT 8').all() as { customer_address: string; credit_rao: number; spent_rao: number }[]).map(a => {
+    const gamma = a.customer_address.startsWith('gamma:')
+    return { account: short(gamma ? a.customer_address.slice(6) : a.customer_address), unit: gamma ? 'gamma' : 'tao', remaining: a.credit_rao / 1e9, spent: a.spent_rao / 1e9 }
+  })
+
+  // the validator's own status file, when it runs alongside (same FLUX_HOME)
+  const statusFile = join(fluxHome(), 'validator-status.json')
+  const vs = existsSync(statusFile) ? JSON.parse(readFileSync(statusFile, 'utf8')) : null
+  const lastUpdate = weightsFrom ? Number(((await q.lastUpdate(netuid)).toJSON() as number[])[weightsFrom.uid] ?? 0) : null
+
+  return {
+    service: { netuid, role: ctx.role, hotkey: short(ctx.serviceHotkey), checker: ctx.checker, priceTao: ctx.priceRao / 1e9, priceGamma: ctx.priceGamma / 1e9, block },
+    totals: { requests: t.n, answered: t.answered ?? 0, passRate: answers ? passing / answers : null, answers, revenue, customers: customers.length },
+    miners,
+    requests,
+    customers,
+    validator: {
+      uid: weightsFrom?.uid ?? permits[0]?.uid ?? null,
+      weightsSetAt: lastUpdate,
+      trusted: vs?.trustGateway ?? null,
+      verifiedReceipts: vs?.verifiedReceipts ?? null,
+      rejectedReceipts: vs?.rejectedReceipts ?? null,
+      note: vs ? (vs.trustGateway !== false ? null
+        : vs.gatewayDisagreements > 0 ? `${vs.gatewayDisagreements} audit disagreement${vs.gatewayDisagreements > 1 ? 's' : ''}`
+        : vs.crossCheckMismatches?.length ? 'Receipts contradict hidden tests'
+        : vs.withholdingVerdict?.persistent?.length ? `${vs.withholdingVerdict.persistent.length} receipt${vs.withholdingVerdict.persistent.length > 1 ? 's' : ''} withheld`
+        : vs.withholdingVerdict?.distrust ? 'Receipts repeatedly missing' : 'Receipts rejected') : null,
+    },
+  }
+}
+
+/** Serve the built dashboard (dashboard/dist) at / */
+export function dashboardFile(urlPath: string): { body: Buffer; type: string } | undefined {
+  const dist = resolve(process.cwd(), 'dashboard/dist')
+  const name = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '')
+  if (!/^[\w.-]+$/.test(name)) return undefined
+  const file = join(dist, name)
+  if (!existsSync(file)) return undefined
+  const type = name.endsWith('.html') ? 'text/html; charset=utf-8' : name.endsWith('.js') ? 'text/javascript; charset=utf-8' : name.endsWith('.css') ? 'text/css; charset=utf-8' : name.endsWith('.svg') ? 'image/svg+xml' : 'application/octet-stream'
+  return { body: readFileSync(file), type }
+}

@@ -23,6 +23,7 @@ import { invoiceChecker } from '../examples/invoice/checker.ts'
 import { reserve, refund, settle, balance, lookupApiKey, createApiKey, gammaAccount, isGammaAccount, gammaBalanceDoc, type ApiKeyRow } from './billing.ts'
 import { watchPayments } from './deposits.ts'
 import { servicesDocument, openApiSpec, pricingDocument } from './service-docs.ts'
+import { dashboardSnapshot, dashboardFile } from './dashboard.ts'
 
 const cfg = loadConfig()
 if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
@@ -152,6 +153,7 @@ function hotkeyCaller(req: IncomingMessage, body: Uint8Array): string {
   return btVerify(req.headers, body, { method: req.method!, target: req.url!, self: gateway.address, trustedScheme: () => 'sr25519', nonceStore: customerNonces })
 }
 const baseUrl = cfg.gateway.publicUrl ?? `http://127.0.0.1:${cfg.gateway.port}`
+const snapshot = dashboardSnapshot({ db, api, netuid, serviceHotkey: gateway.address, role: cfg.service.role, checker: checker.name, priceRao: cfg.gateway.priceRao, priceGamma: cfg.gateway.priceGamma, neurons: () => neurons, miners })
 
 createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://x')
@@ -177,6 +179,11 @@ createServer(async (req, res) => {
       if (!rows.length) return send(res, 404, { error: 'not_found_or_expired' })
       console.log(`audit ${id} served to validator ${who.slice(0, 8)}…`)
       return send(res, 200, { request_id: id, request_body: rows.find(r => r.miner_hotkey === '')?.body, responses: Object.fromEntries(rows.filter(r => r.miner_hotkey).map(r => [r.miner_hotkey, r.body])) })
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/dashboard') return send(res, 200, await snapshot())
+    if (req.method === 'GET' && !url.pathname.startsWith('/v1/') && !url.pathname.endsWith('.json')) {
+      const f = dashboardFile(url.pathname)
+      if (f) return res.writeHead(200, { 'content-type': f.type, 'cache-control': 'no-cache' }).end(f.body)
     }
     if (req.method === 'GET' && url.pathname === '/services.json') return send(res, 200, servicesDocument(baseUrl, netuid, gateway.address))
     if (req.method === 'GET' && url.pathname === '/openapi.json') return send(res, 200, openApiSpec(baseUrl))

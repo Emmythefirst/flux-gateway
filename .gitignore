@@ -19,3 +19,4 @@ __pycache__/
 .data/
 phase0/bde_run*.log
 .flux/
+dashboard/dist/

@@ -14,6 +14,7 @@
     "flux": "tsx src/cli/flux.ts",
     "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json",
+    "dashboard:build": "node scripts/build-dashboard.mjs",
     "py:setup": "uv venv .venv --python 3.12 && uv pip install --python .venv/bin/python -r python/requirements.txt"
   },
   "dependencies": {
@@ -21,10 +22,14 @@
     "@polkadot/keyring": "14.0.3",
     "@polkadot/util": "14.0.3",
     "@polkadot/util-crypto": "14.0.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "tsx": "4.23.16"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
     "typescript": "^5.8.3"
   }
 }
