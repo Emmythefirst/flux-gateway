@@ -20,6 +20,7 @@ import { weightsFromReceipts, crossCheck, means, tallyReceipts, paymentWeightsFo
 import { findGaps, retryMissing, WithholdingTracker, type MinerLogEntry } from '../core/minerlog.ts'
 import { findCoverageGaps, CoverageTracker, DEFAULT_COVERAGE_POLICY } from '../core/coverage.ts'
 import { invoiceChecker } from '../examples/invoice/checker.ts'
+import { runChecker } from '../checker/types.ts'
 import { generateInvoice } from '../examples/invoice/invoice.ts'
 
 const cfg = loadConfig()
@@ -75,14 +76,18 @@ async function auditOne(g: Gateway, r: Receipt, ours: Receipt[]): Promise<'agree
   const a: any = await res.json()
   if (sha256Hex(a.request_body ?? '') !== r.request_sha256) return 'disagree'
   const request = { text: JSON.parse(a.request_body).text }
-  for (const rec of ours) {
-    if (rec.status !== 'ok') continue
+  // re-run the owner's checker over the same answers, the same way the gateway did (all at once)
+  const answered = ours.filter(rec => rec.status === 'ok')
+  const answers: unknown[] = []
+  for (const rec of answered) {
     const body = a.responses?.[rec.miner_hotkey]
     if (typeof body !== 'string' || sha256Hex(body) !== rec.response_sha256) return 'disagree'
-    let answer: unknown
-    try { answer = JSON.parse(body) } catch { answer = undefined }
-    const mine = answer === undefined ? { pass: false, score: 0 } : await invoiceChecker.check(request, answer as any) // checkers may be async
-    if (mine.pass !== rec.pass || Math.abs(mine.score - rec.score) > 1e-6) return 'disagree'
+    try { answers.push(JSON.parse(body)) } catch { answers.push(undefined) }
+  }
+  const mine = await runChecker(invoiceChecker as any, request, answers)
+  for (const [i, rec] of answered.entries()) {
+    const expect = answers[i] === undefined ? { pass: false, score: 0 } : mine[i]
+    if (expect.pass !== rec.pass || Math.abs(expect.score - rec.score) > 1e-6) return 'disagree'
   }
   return 'agree'
 }

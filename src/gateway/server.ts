@@ -18,7 +18,7 @@ import { connect, metagraph, raoToTao, chainId, type Neuron } from '../core/chai
 import { openDb, kvGet, kvSet } from '../core/db.ts'
 import { sign as btSign, verify as btVerify, AuthError, NonceStore } from '../core/btauth.ts'
 import { signReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt, type CallStatus } from '../core/receipts.ts'
-import type { Checker, CheckResult } from '../checker/types.ts'
+import { runChecker, type Checker, type CheckResult } from '../checker/types.ts'
 import { invoiceChecker } from '../examples/invoice/checker.ts'
 import { reserve, refund, settle, balance, lookupApiKey, createApiKey, gammaAccount, isGammaAccount, gammaBalanceDoc, type ApiKeyRow } from './billing.ts'
 import { watchPayments } from './deposits.ts'
@@ -100,8 +100,7 @@ async function callMiner(m: Neuron, requestId: string, body: Buffer, request: un
     if (!verifySr25519(minerResponseMessage(requestId, sha256Hex(raw), gateway.address), sig, m.hotkey)) return fail('bad_signature', 'response not signed by the miner hotkey')
     let answer: unknown
     try { answer = JSON.parse(raw.toString('utf8')) } catch { return fail('ok', 'response is not JSON', { raw, sig }) }
-    const check = await checker.check(request, answer)
-    return { miner: m, status: 'ok', latency: Math.round(performance.now() - t0), raw, sig, answer, check: { pass: !!check.pass, score: Math.max(0, Math.min(1, Number(check.score) || 0)), reason: String(check.reason).slice(0, 200) } }
+    return { miner: m, status: 'ok', latency: Math.round(performance.now() - t0), raw, sig, answer, check: { pass: false, score: 0, reason: 'not checked yet' } }
   } catch (e: any) {
     return e?.name === 'TimeoutError' ? fail('timeout', `no answer within ${cfg.gateway.minerTimeoutMs} ms`) : fail('error', `miner unreachable: ${e?.cause?.code ?? e?.message ?? e}`)
   }
@@ -117,6 +116,10 @@ async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?
   const body = Buffer.from(JSON.stringify({ request_id: requestId, text: request.text }))
   const called = fault?.[1] === 'skip' ? ms.filter(m => m.hotkey !== fault[2]) : ms
   const results = await Promise.all(called.map(m => callMiner(m, requestId, body, request)))
+  // the owner's checker sees every answer at once (`checkAll` lets it compare miners, e.g. consensus)
+  const answered = results.filter(r => r.status === 'ok' && r.raw)
+  const verdicts = await runChecker(checker, request, answered.map(r => r.answer))
+  answered.forEach((r, i) => { r.check = r.answer === undefined ? { pass: false, score: 0, reason: 'response is not JSON' } : verdicts[i] })
   const winner = results.filter(r => r.check.pass).sort((a, b) => b.check.score - a.check.score || a.latency - b.latency)[0]
   const paid = !!winner
   if (paid) settle(db, key.customer_address, price); else refund(db, key.customer_address, price)
