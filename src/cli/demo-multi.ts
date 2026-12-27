@@ -1,7 +1,9 @@
-// `flux demo --multi`: two gateways on one subnet, one of them misbehaving.
+// `flux demo --multi`: three gateways on one subnet, two of them misbehaving.
 //   Gateway A: the subnet owner's (honest).
 //   Gateway B: a second validator's published service, run with a TEST-ONLY fault switch that makes it
 //              never call the best miner (starvation).
+//   Gateway C: a third validator's service whose fault switch signs fake "timeout" receipts for the best
+//              miner without ever calling it (phantom failures).
 // The validator scores from both, trusts each separately, catches B from B's own signed receipts,
 // drops it, and keeps setting weights from A. Fresh local chain, real chain calls throughout.
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, createWriteStream } from 'node:fs'
@@ -37,15 +39,16 @@ export async function demoMulti(): Promise<boolean> {
   const t0 = Date.now()
   process.env.FLUX_HOME = join(process.env.FLUX_HOME ?? '.flux', 'demo')
   rmSync(fluxHome(), { recursive: true, force: true })
-  const homeA = fluxHome(), homeB = join(homeA, 'gateway-b')
-  const A = 'http://127.0.0.1:8080', B = 'http://127.0.0.1:8081'
+  const homeA = fluxHome(), homeB = join(homeA, 'gateway-b'), homeC = join(homeA, 'gateway-c')
+  const A = 'http://127.0.0.1:8080', B = 'http://127.0.0.1:8081', C = 'http://127.0.0.1:8082'
   const base = defaultConfig()
-  saveConfig({ ...base, validator: { ...base.validator, sampleRate: 1, intervalSec: 3, gateways: [A, B] } })
+  saveConfig({ ...base, validator: { ...base.validator, sampleRate: 1, intervalSec: 3, gateways: [A, B, C] } })
   const cfg = loadConfig()
   await cryptoReady()
-  say(c.bold('Flux demo: two gateways on one subnet, one of them starving the best miner'))
-  say(c.dim('Gateway B runs with a TEST-ONLY fault switch (FLUX_FAULT=skip:<UID 2>). Detection uses only real receipts and chain state.'))
-  let api: Api | undefined, stack: Stack | undefined, gwB: ReturnType<typeof spawn> | undefined
+  say(c.bold('Flux demo: three gateways on one subnet; one starves the best miner, one fakes its failures'))
+  say(c.dim('Gateways B and C run with TEST-ONLY fault switches (skip / fake-timeout of UID 2). Detection uses only real receipts, miner logs and chain state.'))
+  let api: Api | undefined, stack: Stack | undefined
+  const extra: ReturnType<typeof spawn>[] = []
   try {
     api = await ensureLocalChain(cfg, s => info(`[chain] ${s}`), true)
     const genesis = await chainId(api)
@@ -55,25 +58,32 @@ export async function demoMulti(): Promise<boolean> {
     const alice = keyFromUri('//Alice')
     const good = keyFromUri(cfg.keys.minerGoodHot).address, bad = keyFromUri(cfg.keys.minerBadHot).address
 
-    // a second validator runs gateway B as its published service (no owner rights)
-    const v2 = { cold: keyFromUri('//FluxValidator2'), hot: keyFromUri('//FluxValidator2/hot') }
-    await send(api, api.tx.utility.batchAll([api.tx.balances.transferKeepAlive(v2.cold.address, 2000n * TAO), api.tx.balances.transferKeepAlive(v2.hot.address, TAO)]), alice, 'fund v2')
-    await send(api, t.burnedRegister(netuid, v2.hot.address), v2.cold, 'register v2')
-    await send(api, t.addStake(v2.hot.address, netuid, 1000n * TAO), v2.cold, 'stake v2')
-    const v2uid = Number((await q.uids(netuid, v2.hot.address)).unwrap().toString())
-    for (let i = 0; i < 120 && !((await q.validatorPermit(netuid)).toJSON() as boolean[])[v2uid]; i++) await waitBlocks(api, 5)
-    await send(api, t.setService(netuid, v2.hot.address, `${B}/services.json`), v2.cold, 'setService v2')
-    info(`[setup] second validator uid ${v2uid} holds a permit and published gateway B as its service`)
-    mkdirSync(homeB, { recursive: true })
-    writeFileSync(join(homeB, 'config.json'), JSON.stringify({ ...cfg, keys: { ...cfg.keys, validatorCold: '//FluxValidator2', validatorHot: '//FluxValidator2/hot', billing: '//FluxGatewayBilling2' }, service: { role: 'validator' }, gateway: { ...cfg.gateway, port: 8081, publicUrl: B }, minerAllowlist: [good, bad], validator: { ...cfg.validator, gateways: [B] } }, null, 2))
+    // two more validators run gateways B and C as their published services (no owner rights)
+    async function serviceValidator(n: number, url: string, home: string, port: number) {
+      const v = { cold: keyFromUri(`//FluxValidator${n}`), hot: keyFromUri(`//FluxValidator${n}/hot`) }
+      await send(api!, api!.tx.utility.batchAll([api!.tx.balances.transferKeepAlive(v.cold.address, 2000n * TAO), api!.tx.balances.transferKeepAlive(v.hot.address, TAO)]), alice, `fund v${n}`)
+      await send(api!, t.burnedRegister(netuid, v.hot.address), v.cold, `register v${n}`)
+      await send(api!, t.addStake(v.hot.address, netuid, 1000n * TAO), v.cold, `stake v${n}`)
+      const uid = Number((await q.uids(netuid, v.hot.address)).unwrap().toString())
+      for (let i = 0; i < 120 && !((await q.validatorPermit(netuid)).toJSON() as boolean[])[uid]; i++) await waitBlocks(api!, 5)
+      await send(api!, t.setService(netuid, v.hot.address, `${url}/services.json`), v.cold, `setService v${n}`)
+      mkdirSync(home, { recursive: true })
+      writeFileSync(join(home, 'config.json'), JSON.stringify({ ...cfg, keys: { ...cfg.keys, validatorCold: `//FluxValidator${n}`, validatorHot: `//FluxValidator${n}/hot`, billing: `//FluxGatewayBilling${n}` }, service: { role: 'validator' }, gateway: { ...cfg.gateway, port, publicUrl: url }, minerAllowlist: [good, bad], validator: { ...cfg.validator, gateways: [url] } }, null, 2))
+      info(`[setup] validator uid ${uid} holds a permit and published ${url} as its service`)
+      return uid
+    }
+    const v2uid = await serviceValidator(2, B, homeB, 8081)
+    const v3uid = await serviceValidator(3, C, homeC, 8082)
 
     stack = await startServices('files')
-    const out = createWriteStream(join(homeA, 'logs', 'gateway-b.log'))
-    gwB = spawn(process.execPath, ['--import', 'tsx', 'src/gateway/server.ts'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, FLUX_HOME: homeB, FLUX_FAULT: `skip:${good}` } })
-    gwB.stdout!.pipe(out); gwB.stderr!.pipe(out)
-    const infoA: any = await until(async () => { const r = await fetch(`${A}/v1/info`); return r.ok ? r.json() : undefined }, 60_000)
-    const infoB: any = await until(async () => { const r = await fetch(`${B}/v1/info`); return r.ok ? r.json() : undefined }, 60_000)
-    if (!infoA || !infoB) throw new Error('a gateway did not start; see logs/')
+    for (const [home, fault, name] of [[homeB, `skip:${good}`, 'gateway-b'], [homeC, `fake-timeout:${good}`, 'gateway-c']]) {
+      const out = createWriteStream(join(homeA, 'logs', `${name}.log`))
+      const p = spawn(process.execPath, ['--import', 'tsx', 'src/gateway/server.ts'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, FLUX_HOME: home, FLUX_FAULT: fault } })
+      p.stdout!.pipe(out); p.stderr!.pipe(out); extra.push(p)
+    }
+    const infoOf = (url: string) => until(async () => { const r = await fetch(`${url}/v1/info`); return r.ok ? r.json() : undefined }, 60_000)
+    const infoA: any = await infoOf(A), infoB: any = await infoOf(B), infoC: any = await infoOf(C)
+    if (!infoA || !infoB || !infoC) throw new Error('a gateway did not start; see logs/')
     const neurons = await metagraph(api, netuid)
     const uidOf = new Map(neurons.map(n => [n.hotkey, n.uid]))
     const goodUid = uidOf.get(good)!, badUid = uidOf.get(bad)!, vUid = uidOf.get(keyFromUri(cfg.keys.validatorHot).address)!
@@ -82,25 +92,28 @@ export async function demoMulti(): Promise<boolean> {
     const gwStatus = (url: string) => status()?.gateways?.find((g: any) => g.url === url)
 
     // ---- 1 ----
-    step(1, 'Two gateways serve the same subnet, each allowed by the chain')
+    step(1, 'Three gateways serve the same subnet, each allowed by the chain')
     const subnetOwner = await ownerHotkey(api, netuid)
     const trustA = await trustedServiceHotkey(api, netuid, infoA.gateway_hotkey), trustB = await trustedServiceHotkey(api, netuid, infoB.gateway_hotkey)
     check(trustA.ok && trustA.role === 'owner' && infoA.gateway_hotkey === subnetOwner, `gateway A signs as the subnet owner hotkey (chain: SubnetOwnerHotkey)`)
     check(trustB.ok && trustB.role === 'validator', `gateway B signs as validator uid ${v2uid}, which the chain shows holds a permit and published the service`)
+    const trustC = await trustedServiceHotkey(api, netuid, infoC.gateway_hotkey)
+    check(trustC.ok && trustC.role === 'validator', `gateway C signs as validator uid ${v3uid}, likewise allowed by the chain`)
 
     // customers with credit on both gateways
     const customer = keyFromUri(cfg.keys.customer)
     const keyA = createApiKey(openDb(dbPath()), customer.address).key
     const keyB = createApiKey(openDb(join(homeB, 'flux.db')), customer.address).key
-    await send(api, api.tx.utility.batchAll([api.tx.balances.transferKeepAlive(infoA.billing_address, TAO), api.tx.balances.transferKeepAlive(infoB.billing_address, TAO)]), customer, 'deposits')
+    const keyC = createApiKey(openDb(join(homeC, 'flux.db')), customer.address).key
+    await send(api, api.tx.utility.batchAll([infoA, infoB, infoC].map(i => api!.tx.balances.transferKeepAlive(i.billing_address, TAO))), customer, 'deposits')
     const bal = async (url: string, key: string) => Number(((await fetch(`${url}/v1/balance`, { headers: { authorization: `Bearer ${key}` } }).then(r => r.json())) as any).remaining_tao)
-    await until(async () => ((await bal(A, keyA)) >= 1 && (await bal(B, keyB)) >= 1 ? true : undefined), 90_000)
+    await until(async () => ((await bal(A, keyA)) >= 1 && (await bal(B, keyB)) >= 1 && (await bal(C, keyC)) >= 1 ? true : undefined), 90_000)
     // the starvation check only expects miners seen serving for longer than its grace period
     await until(async () => (status() ? true : undefined), 60_000)
     await sleep(22_000)
 
     // ---- 2 ----
-    step(2, 'Customers use both gateways; gateway B leaves the best miner out')
+    step(2, 'Customers use all three; B leaves the best miner out, C claims it timed out')
     const post = (url: string, key: string) => fetch(`${url}/v1/extract`, { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(generateInvoice(Math.floor(Math.random() * 1e9)).request) }).then(async r => ({ status: r.status, body: await r.json() as any }))
     const a1 = await post(A, keyA)
     const paidBlock = await bestBlock(api)
@@ -108,11 +121,17 @@ export async function demoMulti(): Promise<boolean> {
     const bs = [await post(B, keyB), await post(B, keyB), await post(B, keyB)]
     const bReceipts: Receipt[] = bs.flatMap(r => r.body.receipts ?? [])
     check(bReceipts.length === 3 && bReceipts.every(r => r.miner_uid === badUid && verifyReceipt(r, infoB.gateway_hotkey, genesis).ok), `via gateway B: 3 requests, and B's own signed receipts show only UID ${badUid} was called; UID ${goodUid} was left out of all three`)
+    const cs = [await post(C, keyC), await post(C, keyC), await post(C, keyC)]
+    const cReceipts: Receipt[] = cs.flatMap(r => r.body.receipts ?? [])
+    const fake = cReceipts.filter(r => r.miner_uid === goodUid)
+    check(fake.length === 3 && fake.every(r => r.status === 'timeout' && verifyReceipt(r, infoC.gateway_hotkey, genesis).ok), `via gateway C: 3 requests, and C signed a "timeout" receipt for UID ${goodUid} each time (it never called it)`)
 
     // ---- 3 ----
     step(3, 'The validator checks each gateway separately')
     const caught = await until(async () => { const b = gwStatus(B); return b && b.trusted === false && /starving/.test(b.reason) ? b : undefined }, 120_000)
     check(!!caught, `gateway B distrusted: ${caught?.reason ?? gwStatus(B)?.reason ?? 'no verdict'}`)
+    const caughtC = await until(async () => { const x = gwStatus(C); return x && x.trusted === false && /never received/.test(x.reason) ? x : undefined }, 150_000)
+    check(!!caughtC, `gateway C distrusted: ${caughtC?.reason ?? gwStatus(C)?.reason ?? 'no verdict'} (UID ${goodUid}'s own log has none of those calls, and it answered the validator's tests at the same time)`)
     const a = gwStatus(A)
     check(!!a && a.trusted === true, `gateway A still trusted: ${a?.reason ?? 'no verdict'}`)
 
@@ -123,9 +142,9 @@ export async function demoMulti(): Promise<boolean> {
       const s = status()
       return lu > paidBlock && s?.trustedGateways?.length === 1 && s.trustedGateways[0] === A ? s : undefined
     }, 240_000)
-    check(!!set, `validator set weights from 1 of 2 gateways (${set?.trustedGateways?.join(', ') ?? 'none'})`)
+    check(!!set, `validator set weights from 1 of 3 gateways (${set?.trustedGateways?.join(', ') ?? 'none'})`)
     const fromA: Receipt[] = ((await fetch(`${A}/v1/receipts?after=0&limit=500`).then(r => r.json())) as any).receipts.filter((r: Receipt) => verifyReceipt(r, infoA.gateway_hotkey, genesis).ok)
-    const expected = weightsFromReceipts(fromA, uidOf, new Set([subnetOwner, keyFromUri(cfg.keys.validatorHot).address, infoB.gateway_hotkey]), paymentWeightsFor(cfg.network, cfg.validator.paymentWeights))
+    const expected = weightsFromReceipts(fromA, uidOf, new Set([subnetOwner, keyFromUri(cfg.keys.validatorHot).address, infoB.gateway_hotkey, infoC.gateway_hotkey]), paymentWeightsFor(cfg.network, cfg.validator.paymentWeights))
     const onChain = (await q.weights(netuid, vUid)).toJSON() as [number, number][]
     const nz = (rows: [number, number][]) => JSON.stringify(rows.filter(([, w]) => w > 0))
     check(nz(onChain) === nz(expected.uids.map((u, i) => [u, expected.weights[i]])), `on-chain weights ${JSON.stringify(onChain)} = weights recomputed from gateway A's verified receipts alone`)
@@ -138,7 +157,7 @@ export async function demoMulti(): Promise<boolean> {
     if (!current) step(0, 'Setup')
     check(false, `aborted: ${e.message}`)
   } finally {
-    gwB?.kill('SIGTERM')
+    for (const p of extra) p.kill('SIGTERM')
     await stack?.stop()
     await api?.disconnect().catch(() => {})
   }

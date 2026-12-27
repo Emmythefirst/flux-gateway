@@ -19,6 +19,7 @@ import { verifyReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Recei
 import { weightsFromReceipts, crossCheck, means, tallyReceipts, paymentWeightsFor, type ScoreTally } from '../core/weights.ts'
 import { findGaps, retryMissing, WithholdingTracker, type MinerLogEntry } from '../core/minerlog.ts'
 import { findCoverageGaps, CoverageTracker, DEFAULT_COVERAGE_POLICY } from '../core/coverage.ts'
+import { judgeFailures, type Observation } from '../core/failures.ts'
 import { invoiceChecker } from '../examples/invoice/checker.ts'
 import { runChecker } from '../checker/types.ts'
 import { generateInvoice } from '../examples/invoice/invoice.ts'
@@ -40,6 +41,8 @@ const myHiddenIds = new Set<string>() // our own hidden-test requests, never cou
 const hidden = new Map<string, ScoreTally>()
 const firstSeen = new Map<string, number>() // miner hotkey -> when this validator first saw it serving
 const minerLogs = new Map<string, { entries: MinerLogEntry[]; cursor: number }>()
+const logReadable = new Set<string>()          // miners whose log was read this tick
+const observations = new Map<string, Observation[]>() // our own direct contacts with each miner (hidden tests)
 let lastWeightsTx: { block: number; blockHash: string; txHash: string | null; call: string } | null = null
 
 /** Everything this validator knows about one gateway. */
@@ -54,6 +57,8 @@ class Gateway {
   rejected = 0
   withholding = new WithholdingTracker()
   coverage = new CoverageTracker()
+  phantom = new CoverageTracker()        // claims that miners failed calls they never received
+  scoring: Receipt[] = []                // window minus failure receipts that aren't corroborated
   constructor(readonly url: string) {}
 }
 const gateways = gatewayUrls.map(u => new Gateway(u))
@@ -92,7 +97,7 @@ async function auditOne(g: Gateway, r: Receipt, ours: Receipt[]): Promise<'agree
   return 'agree'
 }
 
-async function hiddenTest(m: Neuron): Promise<{ score: number; reason: string }> {
+async function hiddenTest(m: Neuron): Promise<{ score: number; reason: string; reached: boolean }> {
   const { request, truth } = generateInvoice(Math.floor(Math.random() * 2 ** 31))
   const requestId = randomId('hid')
   myHiddenIds.add(requestId)
@@ -100,14 +105,14 @@ async function hiddenTest(m: Neuron): Promise<{ score: number; reason: string }>
   try {
     const res = await fetch(`http://${m.axon!.ip}:${m.axon!.port}/extract`, { method: 'POST', body, headers: { ...btSign(me, { method: 'POST', target: '/extract', body, receiver: m.hotkey }), 'content-type': 'application/json' }, signal: AbortSignal.timeout(cfg.gateway.minerTimeoutMs) })
     const raw = Buffer.from(await res.arrayBuffer())
-    if (!res.ok) return { score: 0, reason: `HTTP ${res.status} ${raw.toString('utf8').slice(0, 120)}` }
-    if (!verifySr25519(minerResponseMessage(requestId, sha256Hex(raw), me.address), res.headers.get(MINER_SIGNATURE_HEADER) ?? '', m.hotkey)) return { score: 0, reason: 'response not signed by miner' }
+    if (!res.ok) return { score: 0, reason: `HTTP ${res.status} ${raw.toString('utf8').slice(0, 120)}`, reached: false }
+    if (!verifySr25519(minerResponseMessage(requestId, sha256Hex(raw), me.address), res.headers.get(MINER_SIGNATURE_HEADER) ?? '', m.hotkey)) return { score: 0, reason: 'response not signed by miner', reached: false }
     const answer = JSON.parse(raw.toString('utf8'))
     const c = await invoiceChecker.check(request, answer) // checkers may be async
     // ground truth is known here, so a consistent but wrong answer also scores below 1
-    if (c.pass && canonicalJson(answer) === canonicalJson(truth)) return { score: 1, reason: 'matches ground truth' }
-    return c.pass ? { score: 0.5, reason: 'passes checks but differs from ground truth' } : { score: 0, reason: c.reason }
-  } catch (e: any) { return { score: 0, reason: e?.name === 'TimeoutError' ? 'timeout' : `unreachable: ${e?.cause?.code ?? e?.message}` } }
+    if (c.pass && canonicalJson(answer) === canonicalJson(truth)) return { score: 1, reason: 'matches ground truth', reached: true }
+    return c.pass ? { score: 0.5, reason: 'passes checks but differs from ground truth', reached: true } : { score: 0, reason: c.reason, reached: true }
+  } catch (e: any) { return { score: 0, reason: e?.name === 'TimeoutError' ? 'timeout' : `unreachable: ${e?.cause?.code ?? e?.message}`, reached: false } }
 }
 
 /** Run every check on one gateway. Returns its status; `trusted` decides whether its receipts count. */
@@ -179,8 +184,18 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
   const coverage = g.coverage.verdict(epoch)
   for (const [hk, ids] of uncovered) log(`[${g.url}] coverage: miner uid ${uidOf.get(hk)} left out of ${ids.length} request(s)`)
 
-  // 5. what its receipts say about each miner vs what our own hidden tests saw
-  const mismatches = crossCheck(means(tallyReceipts(g.window, paymentWeights)), hidden, cfg.validator.crossCheckTolerance ?? 0.5)
+  // 5. failure receipts ("timeout", "error") count against a miner only if corroborated (see core/failures.ts)
+  const judged = judgeFailures(g.window, hk => ({
+    logIds: logReadable.has(hk) ? new Set((minerLogs.get(hk)?.entries ?? []).filter(e => e.caller === g.hotkey).map(e => e.request_id)) : undefined,
+    observations: observations.get(hk) ?? [],
+  }), Date.now())
+  g.phantom.observe(epoch, judged.phantom)
+  const phantom = g.phantom.verdict(epoch)
+  for (const [hk, ids] of judged.phantom) log(`[${g.url}] phantom failures: ${ids.length} receipt(s) claim miner uid ${uidOf.get(hk)} failed calls it never received, while it answered our own tests`)
+  g.scoring = g.window.filter(r => !judged.excluded.has(`${r.request_id}:${r.miner_hotkey}`))
+
+  // 6. what its receipts say about each miner vs what our own hidden tests saw
+  const mismatches = crossCheck(means(tallyReceipts(g.scoring, paymentWeights)), hidden, cfg.validator.crossCheckTolerance ?? 0.5)
 
   const problems = [
     !trust.ok && `not allowed to run a service on chain (${trust.why})`,
@@ -188,13 +203,14 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     mismatches.length > 0 && `receipts contradict hidden tests for ${mismatches.length} miner(s)`,
     withholding.distrust && `withholding: ${withholding.reason}`,
     coverage.distrust && `starving miners: ${coverage.reason}`,
+    phantom.distrust && `claims miners failed calls they never received (${phantom.starved.reduce((a, s) => Math.max(a, s.requests), 0)} receipts)`,
   ].filter(Boolean) as string[]
   if (problems.length) log(`[${g.url}] DISTRUSTED: ${problems.join('; ')}`)
   return {
     ...status, trusted: problems.length === 0, reason: problems.join('; ') || 'all checks passed',
     gatewayDisagreements: g.disagreements, crossCheckMismatches: mismatches, rejectedReceipts: g.rejected,
     verifiedReceipts: g.window.length, receiptIds: [...new Set(g.window.map(r => r.request_id))],
-    withholding: gaps, withholdingVerdict: withholding, coverage: coverage,
+    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, phantom, failureReceiptsCounted: judged.counted, failureReceiptsExcluded: judged.excluded.size,
   }
 }
 
@@ -211,16 +227,18 @@ async function tick() {
     const h = await hiddenTest(m)
     const t = hidden.get(m.hotkey) ?? { sum: 0, n: 0 }
     hidden.set(m.hotkey, { sum: t.sum + h.score, n: t.n + 1 })
+    observations.set(m.hotkey, [...(observations.get(m.hotkey) ?? []), { at: Date.now(), ok: h.reached }].slice(-300))
     log(`hidden test uid ${m.uid}: ${h.score} (${h.reason})`)
   }
-  for (const m of miners) await pullMinerLog(m)
+  logReadable.clear()
+  for (const m of miners) if (await pullMinerLog(m)) logReadable.add(m.hotkey)
 
   const epoch = Math.floor((await bestBlock(api)) / (Number((await st(api).tempo(netuid)).toString()) + 1))
   const results: any[] = []
   for (const g of gateways) results.push(await checkGateway(g, miners, uidOf, epoch))
 
   // weights: only from verified, paid receipts of TRUSTED gateways, weighted by how the customer paid
-  const trustedReceipts = gateways.filter((_, i) => results[i].trusted).flatMap(g => g.window)
+  const trustedReceipts = gateways.filter((_, i) => results[i].trusted).flatMap(g => g.scoring)
   const exclude = new Set([subnetOwner, me.address, ...gatewayKeys])
   const { uids, weights, means: receiptMeans } = weightsFromReceipts(trustedReceipts, uidOf, exclude, paymentWeights)
   const scores = Object.fromEntries([...receiptMeans].filter(([hk]) => uidOf.has(hk)).map(([hk, s]) => [uidOf.get(hk), Number(s.toFixed(4))]))

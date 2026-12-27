@@ -60,9 +60,10 @@ const miners = () => neurons.filter(n => n.axon && n.hotkey !== gateway.address 
 // TEST-ONLY FAULT INJECTION (used by `flux demo --multi` to show a misbehaving gateway being caught):
 //   FLUX_FAULT=skip:<miner hotkey>      never send that miner requests (starvation)
 //   FLUX_FAULT=withhold:<miner hotkey>  call it, but publish no receipt for it (withholding)
-const fault = /^(skip|withhold):(\w{46,48})$/.exec(process.env.FLUX_FAULT ?? '')
-if (process.env.FLUX_FAULT && !fault) throw new Error('FLUX_FAULT must be skip:<hotkey> or withhold:<hotkey>')
-if (fault) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will ${fault[1] === 'skip' ? 'never call' : 'withhold receipts for'} miner ${fault[2]} !!!`)
+//   FLUX_FAULT=fake-timeout:<hotkey>  never call that miner, but sign a "timeout" receipt for it
+const fault = /^(skip|withhold|fake-timeout):(\w{46,48})$/.exec(process.env.FLUX_FAULT ?? '')
+if (process.env.FLUX_FAULT && !fault) throw new Error('FLUX_FAULT must be skip:<hotkey>, withhold:<hotkey> or fake-timeout:<hotkey>')
+if (fault) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will ${({ skip: 'never call', withhold: 'withhold receipts for', 'fake-timeout': 'sign fake timeout receipts for' } as Record<string, string>)[fault[1]]} miner ${fault[2]} !!!`)
 
 // ---- payments: test-TAO deposits and gamma spent at this service, from finalized blocks ----
 await watchPayments(api, db, { billingAddress: billing.address, serviceHotkey: gateway.address, netuid }, (kind, who, amt) =>
@@ -114,8 +115,9 @@ async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?
   if (!reserve(db, key.customer_address, price)) return { status: 402, body: isGammaAccount(key.customer_address) ? { error: 'insufficient_balance', spend_gamma_at: gateway.address, netuid, price_gamma: String(price / 1e9) } : { error: 'insufficient_balance', deposit_to: billing.address, price_tao: raoToTao(price) } }
   const requestId = randomId('req')
   const body = Buffer.from(JSON.stringify({ request_id: requestId, text: request.text }))
-  const called = fault?.[1] === 'skip' ? ms.filter(m => m.hotkey !== fault[2]) : ms
+  const called = fault && (fault[1] === 'skip' || fault[1] === 'fake-timeout') ? ms.filter(m => m.hotkey !== fault[2]) : ms
   const results = await Promise.all(called.map(m => callMiner(m, requestId, body, request)))
+  if (fault?.[1] === 'fake-timeout') { const victim = ms.find(m => m.hotkey === fault[2]); if (victim) results.push({ miner: victim, status: 'timeout', latency: cfg.gateway.minerTimeoutMs, check: { pass: false, score: 0, reason: `no answer within ${cfg.gateway.minerTimeoutMs} ms` } }) }
   // the owner's checker sees every answer at once (`checkAll` lets it compare miners, e.g. consensus)
   const answered = results.filter(r => r.status === 'ok' && r.raw)
   const verdicts = await runChecker(checker, request, answered.map(r => r.answer))
