@@ -22,6 +22,7 @@ import { connect, send, TAO } from '../core/chain.ts'
 
 const [cmd, ...args] = process.argv.slice(2)
 import { demo } from './demo.ts'
+import { demoMulti } from './demo-multi.ts'
 
 const c = { dim: (s: string) => `\x1b[2m${s}\x1b[0m`, bold: (s: string) => `\x1b[1m${s}\x1b[0m`, green: (s: string) => `\x1b[32m${s}\x1b[0m`, red: (s: string) => `\x1b[31m${s}\x1b[0m`, cyan: (s: string) => `\x1b[36m${s}\x1b[0m`, yellow: (s: string) => `\x1b[33m${s}\x1b[0m` }
 const say = (s: string) => console.log(s)
@@ -114,6 +115,6 @@ async function key(addr: string) {
   say(`${id}: ${key}\n(shown once; only its hash is stored)`)
 }
 
-const cmds: Record<string, () => Promise<unknown>> = { init, setup, start, request, demo: () => demo(args.includes('--gamma') ? 'gamma' : 'tao', { commitReveal: args.includes('--commit-reveal'), hosted: args.includes('--hosted') }), key: () => key(args[0]) }
-if (!cmds[cmd]) { say('usage: flux init [--network test --netuid N --public-url URL] | setup [--stake TAO] | start | request [--junk] | demo [--gamma] [--commit-reveal] [--hosted] | key <customer-ss58>'); process.exit(1) }
+const cmds: Record<string, () => Promise<unknown>> = { init, setup, start, request, demo: () => (args.includes('--multi') ? demoMulti() : demo(args.includes('--gamma') ? 'gamma' : 'tao', { commitReveal: args.includes('--commit-reveal'), hosted: args.includes('--hosted') })), key: () => key(args[0]) }
+if (!cmds[cmd]) { say('usage: flux init [--network test --netuid N --public-url URL] | setup [--stake TAO] | start | request [--junk] | demo [--gamma] [--commit-reveal] [--hosted] [--multi] | key <customer-ss58>'); process.exit(1) }
 cmds[cmd]().then(r => { if (cmd !== 'start') process.exit(cmd === 'demo' && r === false ? 1 : 0) }, e => { console.error(c.red(`error: ${e.message}`)); process.exit(1) })

@@ -67,3 +67,26 @@ jobs:
           name: demo-logs-${{ matrix.payment }}-${{ matrix.host }}
           path: .flux/demo/logs/
           if-no-files-found: warn
+
+  demo-multi:
+    name: demo (two gateways, one starving a miner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Pull the local chain image
+        run: docker pull ghcr.io/raofoundation/subtensor-localnet:devnet
+      - name: flux demo --multi
+        run: npm run flux -- demo --multi
+      - name: Keep the service logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: demo-logs-multi
+          path: .flux/demo/logs/
+          if-no-files-found: warn
