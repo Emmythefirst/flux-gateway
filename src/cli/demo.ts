@@ -3,9 +3,9 @@
 // gateway's signed receipts (checked against the owner hotkey read from chain) and requires the
 // on-chain weights to equal that result.
 import { existsSync, readFileSync, rmSync } from 'node:fs'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { defaultConfig, saveConfig, loadConfig, fluxHome, dbPath, serviceKeyUri } from '../core/config.ts'
 import { cryptoReady, keyFromUri } from '../core/crypto.ts'
 import { send, st, stx, metagraph, ownerHotkey, bestBlock, raoToTao, chainId, trustedServiceHotkey, TAO, type Api } from '../core/chain.ts'
@@ -284,6 +284,14 @@ export async function demo(payment: 'tao' | 'gamma' = 'tao', opts: { commitRevea
     const expectedRow = expected.uids.map((u, i) => [u, expected.weights[i]]).filter(([, w]) => w > 0)
     const onChainRow = onChain.filter(([, w]) => w > 0)
     check(JSON.stringify(onChainRow) === JSON.stringify(expectedRow), `on-chain weights ${JSON.stringify(onChain)} = weights recomputed here from ${ok.length} verified receipts ${JSON.stringify(expected.uids.map((u, i) => [u, expected.weights[i]]))}`)
+    // a validator written in Python, using the official SDK, reaches the same weights on its own
+    const py = resolve(process.env.FLUX_PYTHON ?? '.venv/bin/python')
+    if (existsSync(py)) {
+      const r = spawnSync(py, ['-m', 'flux_verify', '--gateway', gw, '--netuid', String(netuid), '--network', cfg.ws], { encoding: 'utf8', cwd: resolve('python'), timeout: 120_000 })
+      const v = (() => { try { return JSON.parse(r.stdout) } catch { return null } })()
+      const pyRow = v ? Object.entries(v.weights as Record<string, number>).map(([u, w]) => [Number(u), w]).filter(([, w]) => w > 0) : null
+      check(!!v && v.trusted && JSON.stringify(pyRow) === JSON.stringify(onChainRow), `Python verifier (python -m flux_verify, official SDK) trusts the gateway as ${v?.role ?? '?'}, verifies ${v?.verified ?? 0} receipts and computes the same weights ${JSON.stringify(pyRow)}${v ? '' : ` (failed: ${(r.stderr || '').trim().slice(-160)})`}`)
+    } else info('Python verifier check skipped: run `npm run py:setup` to include it')
     const tempo = Number((await q.tempo(netuid)).toString())
     const b0 = await bestBlock(api)
     await until(async () => ((await bestBlock(api!)) >= b0 + tempo + 2 ? true : undefined), 120_000, 500)
