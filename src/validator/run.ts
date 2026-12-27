@@ -1,21 +1,25 @@
-// Flux validator. Does not blindly trust the gateway:
-//   1. verifies every receipt's gateway signature against the subnet owner hotkey READ FROM CHAIN,
-//      and each miner's signature over its response
-//   2. re-checks a random sample of answers itself (raw bodies from the gateway's audit endpoint,
-//      matched against the hashes in the signed receipts)
-//   3. sends its own hidden test invoices straight to every miner, with known ground truth
-// Then it turns scores into weights and sets them on chain.
+// Flux validator. Scores miners from the receipts of one or more gateways and does not blindly trust
+// any of them. For EACH gateway, separately:
+//   - trust its signing hotkey only if the CHAIN allows it to run a service here (subnet owner hotkey,
+//     or a validator-permit hotkey with a published service), and verify every receipt's signatures
+//   - re-check a sample of its answers (raw bodies from its audit endpoint, matched to receipt hashes)
+//   - compare each miner's own signed call log with its receipts (withholding), with retries
+//   - check that every request it handled went to every eligible miner (coverage / starvation)
+//   - compare what its receipts say about each miner with this validator's own hidden tests
+// A gateway that fails any check is dropped; the others keep counting. Weights come ONLY from the
+// verified, paid receipts of trusted gateways, weighted by how the customer paid.
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { loadConfig, fluxHome, serviceKeyUri } from '../core/config.ts'
+import { loadConfig, fluxHome } from '../core/config.ts'
 import { cryptoReady, keyFromUri, sha256Hex, verifySr25519, randomId, canonicalJson } from '../core/crypto.ts'
 import { connect, metagraph, ownerHotkey, send, st, stx, bestBlock, chainId, trustedServiceHotkey, type Neuron } from '../core/chain.ts'
 import { sign as btSign } from '../core/btauth.ts'
 import { verifyReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt } from '../core/receipts.ts'
-import { weightsFromReceipts, crossCheck, type ScoreTally } from '../core/weights.ts'
+import { weightsFromReceipts, crossCheck, means, tallyReceipts, paymentWeightsFor, type ScoreTally } from '../core/weights.ts'
+import { findGaps, retryMissing, WithholdingTracker, type MinerLogEntry } from '../core/minerlog.ts'
+import { findCoverageGaps, CoverageTracker, DEFAULT_COVERAGE_POLICY } from '../core/coverage.ts'
 import { invoiceChecker } from '../examples/invoice/checker.ts'
-import { findGaps, retryMissing, WithholdingTracker, type MinerLogEntry, type GapReport } from '../core/minerlog.ts'
 import { generateInvoice } from '../examples/invoice/invoice.ts'
 
 const cfg = loadConfig()
@@ -25,19 +29,33 @@ await cryptoReady()
 const me = keyFromUri(cfg.keys.validatorHot)
 const api = await connect(cfg.ws)
 const thisChain = await chainId(api)
-const gatewayUrl = process.env.FLUX_GATEWAY_URL ?? `http://127.0.0.1:${cfg.gateway.port}`
+const paymentWeights = paymentWeightsFor(cfg.network, cfg.validator.paymentWeights)
+const gatewayUrls = process.env.FLUX_GATEWAY_URL ? [process.env.FLUX_GATEWAY_URL] : (cfg.validator.gateways ?? [`http://127.0.0.1:${cfg.gateway.port}`])
 const log = (...a: unknown[]) => console.log(...a)
 
 const WINDOW = 500
-let cursor = 0
-const window: Receipt[] = []
-const audited = new Set<string>()
-// every verified receipt ever seen (for the withholding check), and each miner's own log
-const published: Pick<Receipt, 'request_id' | 'miner_hotkey' | 'request_sha256'>[] = []
-const minerLogs = new Map<string, { entries: MinerLogEntry[]; cursor: number }>()
 const WITHHOLD_GRACE_MS = 15_000
-const withholdingTracker = new WithholdingTracker()
 const myHiddenIds = new Set<string>() // our own hidden-test requests, never counted as gateway calls
+const hidden = new Map<string, ScoreTally>()
+const firstSeen = new Map<string, number>() // miner hotkey -> when this validator first saw it serving
+const minerLogs = new Map<string, { entries: MinerLogEntry[]; cursor: number }>()
+let lastWeightsTx: { block: number; blockHash: string; txHash: string | null; call: string } | null = null
+
+/** Everything this validator knows about one gateway. */
+class Gateway {
+  hotkey = ''
+  cursor = 0
+  window: Receipt[] = []                 // recent verified receipts (for weights)
+  all: Receipt[] = []                    // every verified receipt kept for coverage (bounded)
+  published: Pick<Receipt, 'request_id' | 'miner_hotkey' | 'request_sha256'>[] = []
+  audited = new Set<string>()
+  disagreements = 0
+  rejected = 0
+  withholding = new WithholdingTracker()
+  coverage = new CoverageTracker()
+  constructor(readonly url: string) {}
+}
+const gateways = gatewayUrls.map(u => new Gateway(u))
 
 async function pullMinerLog(m: Neuron): Promise<boolean> {
   const ml = minerLogs.get(m.hotkey) ?? { entries: [], cursor: 0 }
@@ -49,14 +67,10 @@ async function pullMinerLog(m: Neuron): Promise<boolean> {
   minerLogs.set(m.hotkey, ml)
   return true
 }
-const hidden = new Map<string, ScoreTally>()
-let gatewayDisagreements = 0
-let rejectedReceipts = 0
 
-async function auditOne(r: Receipt, ours: Receipt[]): Promise<'agree' | 'disagree' | 'unavailable'> {
+async function auditOne(g: Gateway, r: Receipt, ours: Receipt[]): Promise<'agree' | 'disagree' | 'unavailable'> {
   const target = `/v1/audit/${encodeURIComponent(r.request_id)}`
-  const headers = btSign(me, { method: 'GET', target, body: new Uint8Array(), receiver: r.gateway_hotkey })
-  const res = await fetch(gatewayUrl + target, { headers }).catch(() => null)
+  const res = await fetch(g.url + target, { headers: btSign(me, { method: 'GET', target, body: new Uint8Array(), receiver: r.gateway_hotkey }) }).catch(() => null)
   if (!res?.ok) return 'unavailable'
   const a: any = await res.json()
   if (sha256Hex(a.request_body ?? '') !== r.request_sha256) return 'disagree'
@@ -91,80 +105,132 @@ async function hiddenTest(m: Neuron): Promise<{ score: number; reason: string }>
   } catch (e: any) { return { score: 0, reason: e?.name === 'TimeoutError' ? 'timeout' : `unreachable: ${e?.cause?.code ?? e?.message}` } }
 }
 
-async function tick() {
-  const [subnetOwner, neurons] = await Promise.all([ownerHotkey(api, netuid), metagraph(api, netuid)])
-  // Trust the receipts' signer only if the CHAIN says it may run a service here: the owner hotkey,
-  // or a validator-permit hotkey with a published service (Flux as a validator's service).
-  const owner = keyFromUri(serviceKeyUri(cfg)).address
-  const trust = await trustedServiceHotkey(api, netuid, owner)
-  if (!trust.ok) log(`service hotkey ${owner.slice(0, 8)}… is not trusted on chain (${trust.why}); its receipts are rejected`)
+/** Run every check on one gateway. Returns its status; `trusted` decides whether its receipts count. */
+async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, number>, epoch: number) {
+  // who signs this gateway's receipts? (a claim from /v1/info; the chain decides whether to trust it)
+  if (!g.hotkey) {
+    const info: any = await fetch(`${g.url}/v1/info`).then(r => r.json()).catch(() => null)
+    if (info?.gateway_hotkey) g.hotkey = info.gateway_hotkey
+  }
+  const status: any = { url: g.url, hotkey: g.hotkey || null }
+  if (!g.hotkey) return { ...status, trusted: false, reason: 'gateway unreachable' }
+  const trust = await trustedServiceHotkey(api, netuid, g.hotkey)
+  status.role = trust.role ?? null
+
   // 1. pull and verify receipts
-  const res = await fetch(`${gatewayUrl}/v1/receipts?after=${cursor}`).catch(() => null)
+  const res = await fetch(`${g.url}/v1/receipts?after=${g.cursor}`).catch(() => null)
   if (res?.ok) {
     const { receipts, next } = (await res.json()) as { receipts: Receipt[]; next: number }
-    cursor = next
+    g.cursor = next
     for (const r of receipts) {
-      const v = trust.ok ? verifyReceipt(r, owner, thisChain) : { ok: false, why: `service hotkey not trusted on chain: ${trust.why}` }
-      if (!v.ok || r.netuid !== netuid) { rejectedReceipts++; log(`rejected receipt ${r.request_id}: ${v.why ?? 'wrong netuid'}`); continue }
-      window.push(r)
-      published.push({ request_id: r.request_id, miner_hotkey: r.miner_hotkey, request_sha256: r.request_sha256 })
+      const v = !trust.ok ? { ok: false, why: `signer not trusted on chain: ${trust.why}` }
+        : r.gateway_hotkey !== g.hotkey ? { ok: false, why: 'signed by a different hotkey than this gateway' }
+        : verifyReceipt(r, g.hotkey, thisChain)
+      if (!v.ok || r.netuid !== netuid) { g.rejected++; log(`[${g.url}] rejected receipt ${r.request_id}: ${v.why ?? 'wrong netuid'}`); continue }
+      g.window.push(r); g.all.push(r)
+      g.published.push({ request_id: r.request_id, miner_hotkey: r.miner_hotkey, request_sha256: r.request_sha256 })
     }
-    window.splice(0, Math.max(0, window.length - WINDOW))
+    g.window.splice(0, Math.max(0, g.window.length - WINDOW))
+    g.all.splice(0, Math.max(0, g.all.length - 5 * WINDOW))
   }
+
   // 2. audit a sample of paid requests
   const byReq = new Map<string, Receipt[]>()
-  for (const r of window) byReq.set(r.request_id, [...(byReq.get(r.request_id) ?? []), r])
+  for (const r of g.window) byReq.set(r.request_id, [...(byReq.get(r.request_id) ?? []), r])
   for (const [id, rs] of byReq) {
-    if (audited.has(id) || !rs[0].paid) continue
-    audited.add(id)
+    if (g.audited.has(id) || !rs[0].paid) continue
+    g.audited.add(id)
     if (Math.random() > cfg.validator.sampleRate) continue
-    const verdict = await auditOne(rs[0], rs)
-    if (verdict === 'disagree') gatewayDisagreements++
-    log(`audit ${id}: ${verdict}`)
+    const verdict = await auditOne(g, rs[0], rs)
+    if (verdict === 'disagree') g.disagreements++
+    log(`[${g.url}] audit ${id}: ${verdict}`)
   }
-  // 3. hidden tests, one per miner per tick
+
+  // 3. withholding: calls each miner proves this gateway made vs receipts it published (with retries)
+  const gaps: any[] = []
+  for (const m of miners) {
+    const ml = minerLogs.get(m.hotkey)
+    if (!ml) continue
+    const found = findGaps(ml.entries, g.published, m.hotkey, g.hotkey, Date.now(), WITHHOLD_GRACE_MS, myHiddenIds)
+    let stillMissing = found.missing, retriedFound = 0
+    if (found.missing.length) {
+      const expectedSha = new Map(ml.entries.map(e => [e.request_id, e.request_sha256]))
+      const fetchById = async (id: string) => ((await (await fetch(`${g.url}/v1/receipts?request_id=${encodeURIComponent(id)}`)).json()) as { receipts: Receipt[] }).receipts
+      const r = await retryMissing(found.missing, m.hotkey, fetchById, rr => verifyReceipt(rr as Receipt, g.hotkey, thisChain).ok, expectedSha)
+      for (const f of r.found) g.published.push(f)
+      stillMissing = r.stillMissing; retriedFound = r.found.length
+      log(`[${g.url}] gap: miner uid ${uidOf.get(m.hotkey)} answered ${found.minerCount} calls, ${found.gatewayCount} receipts; ${found.missing.length} missing -> ${retriedFound} found on retry, ${stillMissing.length} still missing`)
+    }
+    g.withholding.observe(epoch, m.hotkey, stillMissing)
+    if (found.forged) log(`[${g.url}] miner uid ${uidOf.get(m.hotkey)} log has ${found.forged} entries without a valid gateway signature (ignored)`)
+    gaps.push({ uid: uidOf.get(m.hotkey), minerCount: found.minerCount, gatewayCount: found.gatewayCount, missing: found.missing, retriedFound, stillMissing, forged: found.forged })
+  }
+  const withholding = g.withholding.verdict(epoch)
+
+  // 4. coverage: did every request go to every eligible miner? (the gateway's own receipts say)
+  const eligible = new Map(miners.map(m => [m.hotkey, firstSeen.get(m.hotkey)!]))
+  const uncovered = findCoverageGaps(g.all, eligible, DEFAULT_COVERAGE_POLICY.graceMs)
+  g.coverage.observe(epoch, uncovered)
+  const coverage = g.coverage.verdict(epoch)
+  for (const [hk, ids] of uncovered) log(`[${g.url}] coverage: miner uid ${uidOf.get(hk)} left out of ${ids.length} request(s)`)
+
+  // 5. what its receipts say about each miner vs what our own hidden tests saw
+  const mismatches = crossCheck(means(tallyReceipts(g.window, paymentWeights)), hidden, cfg.validator.crossCheckTolerance ?? 0.5)
+
+  const problems = [
+    !trust.ok && `not allowed to run a service on chain (${trust.why})`,
+    g.disagreements > 0 && `${g.disagreements} audit disagreement(s)`,
+    mismatches.length > 0 && `receipts contradict hidden tests for ${mismatches.length} miner(s)`,
+    withholding.distrust && `withholding: ${withholding.reason}`,
+    coverage.distrust && `starving miners: ${coverage.reason}`,
+  ].filter(Boolean) as string[]
+  if (problems.length) log(`[${g.url}] DISTRUSTED: ${problems.join('; ')}`)
+  return {
+    ...status, trusted: problems.length === 0, reason: problems.join('; ') || 'all checks passed',
+    gatewayDisagreements: g.disagreements, crossCheckMismatches: mismatches, rejectedReceipts: g.rejected,
+    verifiedReceipts: g.window.length, receiptIds: [...new Set(g.window.map(r => r.request_id))],
+    withholding: gaps, withholdingVerdict: withholding, coverage: coverage,
+  }
+}
+
+async function tick() {
+  const [subnetOwner, neurons] = await Promise.all([ownerHotkey(api, netuid), metagraph(api, netuid)])
+  const uidOf = new Map(neurons.map(n => [n.hotkey, n.uid]))
+  const gatewayKeys = new Set(gateways.map(g => g.hotkey).filter(Boolean))
   const allowMiners = new Set(cfg.minerAllowlist)
-  const miners = neurons.filter(n => n.axon && n.hotkey !== owner && n.hotkey !== subnetOwner && n.hotkey !== me.address && (allowMiners.size === 0 || allowMiners.has(n.hotkey)))
+  const miners = neurons.filter(n => n.axon && n.hotkey !== subnetOwner && n.hotkey !== me.address && !gatewayKeys.has(n.hotkey) && (allowMiners.size === 0 || allowMiners.has(n.hotkey)))
+  for (const m of miners) if (!firstSeen.has(m.hotkey)) firstSeen.set(m.hotkey, Date.now())
+
+  // hidden tests (gateway-independent), then each miner's own log once per tick
   for (const m of miners) {
     const h = await hiddenTest(m)
     const t = hidden.get(m.hotkey) ?? { sum: 0, n: 0 }
     hidden.set(m.hotkey, { sum: t.sum + h.score, n: t.n + 1 })
     log(`hidden test uid ${m.uid}: ${h.score} (${h.reason})`)
   }
-  // 4. weights from verified receipts ONLY; audits and hidden tests are gates on trusting them
-  const uidOf = new Map(neurons.map(n => [n.hotkey, n.uid]))
-  const { uids, weights, means: receiptMeans } = weightsFromReceipts(window, uidOf, new Set([owner, subnetOwner, me.address]))
-  const mismatches = crossCheck(receiptMeans, hidden, cfg.validator.crossCheckTolerance ?? 0.5)
-  // withholding check: calls each miner proves the gateway made vs receipts the gateway published
-  // A gap first triggers re-fetches of those receipts by id (with backoff). Only gaps that survive
-  // the retries become strikes, and the gateway is distrusted only if a gap PERSISTS across checks
-  // or gaps REPEAT across epochs (WithholdingTracker). One transient gap never drops all weights.
+  for (const m of miners) await pullMinerLog(m)
+
   const epoch = Math.floor((await bestBlock(api)) / (Number((await st(api).tempo(netuid)).toString()) + 1))
-  const gaps: (GapReport & { uid: number | undefined; retriedFound: number; stillMissing: string[] })[] = []
-  for (const m of miners) {
-    if (!(await pullMinerLog(m))) continue
-    const g = findGaps(minerLogs.get(m.hotkey)!.entries, published, m.hotkey, owner, Date.now(), WITHHOLD_GRACE_MS, myHiddenIds)
-    let stillMissing = g.missing, retriedFound = 0
-    if (g.missing.length) {
-      const expectedSha = new Map(minerLogs.get(m.hotkey)!.entries.map(e => [e.request_id, e.request_sha256]))
-      const fetchById = async (id: string) => ((await (await fetch(`${gatewayUrl}/v1/receipts?request_id=${encodeURIComponent(id)}`)).json()) as { receipts: Receipt[] }).receipts
-      const r = await retryMissing(g.missing, m.hotkey, fetchById, rr => verifyReceipt(rr as Receipt, owner, thisChain).ok, expectedSha)
-      for (const f of r.found) published.push(f)
-      stillMissing = r.stillMissing; retriedFound = r.found.length
-      log(`gap: miner uid ${uidOf.get(m.hotkey)} answered ${g.minerCount} gateway calls, ${g.gatewayCount} receipts; ${g.missing.length} missing -> ${retriedFound} found on retry (${r.attempts} attempts), ${stillMissing.length} still missing`)
-    }
-    withholdingTracker.observe(epoch, m.hotkey, stillMissing)
-    gaps.push({ ...g, uid: uidOf.get(m.hotkey), retriedFound, stillMissing })
-  }
-  const withholding = withholdingTracker.verdict(epoch)
-  if (withholding.distrust) log(`WITHHOLDING: ${withholding.reason}`)
-  for (const g of gaps) if (g.forged) log(`miner uid ${g.uid} log has ${g.forged} entries without a valid gateway signature (ignored)`)
-  const withheld = withholding.distrust ? Math.max(1, withholding.persistent.length) : 0
-  const trustGateway = gatewayDisagreements === 0 && mismatches.length === 0 && !withholding.distrust
+  const results: any[] = []
+  for (const g of gateways) results.push(await checkGateway(g, miners, uidOf, epoch))
+
+  // weights: only from verified, paid receipts of TRUSTED gateways, weighted by how the customer paid
+  const trustedReceipts = gateways.filter((_, i) => results[i].trusted).flatMap(g => g.window)
+  const exclude = new Set([subnetOwner, me.address, ...gatewayKeys])
+  const { uids, weights, means: receiptMeans } = weightsFromReceipts(trustedReceipts, uidOf, exclude, paymentWeights)
   const scores = Object.fromEntries([...receiptMeans].filter(([hk]) => uidOf.has(hk)).map(([hk, s]) => [uidOf.get(hk), Number(s.toFixed(4))]))
-  const status: any = { at: new Date().toISOString(), netuid, validator: me.address, trustGateway, gatewayDisagreements, crossCheckMismatches: mismatches, withholding: gaps.map(g => ({ uid: g.uid, minerCount: g.minerCount, gatewayCount: g.gatewayCount, missing: g.missing, retriedFound: g.retriedFound, stillMissing: g.stillMissing, forged: g.forged })), withholdingVerdict: withholding, rejectedReceipts, verifiedReceipts: window.length, receiptIds: [...new Set(window.map(r => r.request_id))], scores, hidden: Object.fromEntries([...hidden].map(([hk, t]) => [uidOf.get(hk), Number((t.sum / t.n).toFixed(4))])), weights: { uids, weights } }
-  if (!trustGateway) {
-    status.set = `not set: gateway distrusted (${gatewayDisagreements} audit disagreements, ${mismatches.length} hidden-test mismatches, withholding: ${withholding.reason})`
+  const primary = results[0]
+  // top-level fields describe the first (usually local) gateway; `gateways` has every one
+  const status: any = {
+    at: new Date().toISOString(), netuid, validator: me.address, paymentWeights,
+    trustGateway: primary.trusted, gatewayDisagreements: primary.gatewayDisagreements, crossCheckMismatches: primary.crossCheckMismatches,
+    withholding: primary.withholding, withholdingVerdict: primary.withholdingVerdict, coverage: primary.coverage,
+    rejectedReceipts: primary.rejectedReceipts, verifiedReceipts: primary.verifiedReceipts, receiptIds: primary.receiptIds,
+    gateways: results, trustedGateways: results.filter(r => r.trusted).map(r => r.url),
+    scores, hidden: Object.fromEntries([...hidden].map(([hk, t]) => [uidOf.get(hk), Number((t.sum / t.n).toFixed(4))])), weights: { uids, weights },
+  }
+  if (!results.some(r => r.trusted)) {
+    status.set = `not set: no gateway trusted (${results.map(r => `${r.url}: ${r.reason}`).join(' | ')})`
     log(status.set)
   } else if (!uids.length) {
     status.set = 'not set: no verified paid receipts yet'
@@ -194,13 +260,11 @@ async function tick() {
       status.set = `set at block ~${block}`
       status.onChain = (await q.weights(netuid, myUid)).toJSON()
     }
-    log(`scores ${JSON.stringify(status.scores)} -> weights ${JSON.stringify(status.weights)} (${status.set})`)
+    log(`scores ${JSON.stringify(scores)} from ${status.trustedGateways.length}/${gateways.length} trusted gateway(s) -> weights ${JSON.stringify(status.weights)} (${status.set})`)
   }
   status.weightsTx = lastWeightsTx // the last weights transaction this validator sent (shown with a "View on chain" link)
   writeFileSync(join(fluxHome(), 'validator-status.json'), JSON.stringify(status, null, 2))
 }
-
-let lastWeightsTx: { block: number; blockHash: string; txHash: string | null; call: string } | null = null
 
 /** Commit-reveal path: the chain needs a timelock-encrypted commit, which the official Python SDK builds. */
 function setWithPython(uids: number[], weights: number[]): { text: string; blockHash?: string; extrinsicId?: string } {
@@ -211,7 +275,7 @@ function setWithPython(uids: number[], weights: number[]): { text: string; block
   return { text: `committed via Python SDK (commit-reveal on): ${out.slice(0, 120)}`, blockHash: /block_hash=(0x[0-9a-f]{64})/i.exec(out)?.[1], extrinsicId: /extrinsic_id=(\d+-\d+)/.exec(out)?.[1] }
 }
 
-log(`validator ${me.address} on netuid ${netuid}, gateway ${gatewayUrl}`)
+log(`validator ${me.address} on netuid ${netuid}; scoring from ${gateways.length} gateway(s): ${gatewayUrls.join(', ')}; payment weights ${JSON.stringify(paymentWeights)}`)
 for (;;) {
   await tick().catch(e => log('tick failed:', e.message))
   await new Promise(r => setTimeout(r, cfg.validator.intervalSec * 1000))

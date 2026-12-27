@@ -11,7 +11,7 @@ import { cryptoReady, keyFromUri } from '../core/crypto.ts'
 import { send, st, stx, metagraph, ownerHotkey, bestBlock, raoToTao, chainId, trustedServiceHotkey, TAO, type Api } from '../core/chain.ts'
 import { openDb } from '../core/db.ts'
 import { verifyReceipt, type Receipt } from '../core/receipts.ts'
-import { weightsFromReceipts } from '../core/weights.ts'
+import { weightsFromReceipts, paymentWeightsFor } from '../core/weights.ts'
 import { findGaps, retryMissing, WithholdingTracker, type MinerLogEntry } from '../core/minerlog.ts'
 import { sign as btSign } from '../core/btauth.ts'
 import { createApiKey } from '../gateway/billing.ts'
@@ -279,7 +279,7 @@ export async function demo(payment: 'tao' | 'gamma' = 'tao', opts: { commitRevea
     // independent recomputation: all receipts the gateway published, verified here, -> expected weights
     const all: Receipt[] = ((await fetch(`${gw}/v1/receipts?after=0&limit=500`).then(r => r.json())) as any).receipts
     const ok = all.filter(r => verifyReceipt(r, owner, genesis).ok)
-    const expected = weightsFromReceipts(ok, uidOf, new Set([owner, subnetOwner, keyFromUri(cfg.keys.validatorHot).address]))
+    const expected = weightsFromReceipts(ok, uidOf, new Set([owner, subnetOwner, keyFromUri(cfg.keys.validatorHot).address]), paymentWeightsFor(cfg.network, cfg.validator.paymentWeights))
     const onChain = await weightsRow()
     const expectedRow = expected.uids.map((u, i) => [u, expected.weights[i]]).filter(([, w]) => w > 0)
     const onChainRow = onChain.filter(([, w]) => w > 0)

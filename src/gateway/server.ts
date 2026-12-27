@@ -57,6 +57,13 @@ const minerAllow = new Set(cfg.minerAllowlist)
 // on a shared subnet, route only to our miners: the host's own miners run a different task
 const miners = () => neurons.filter(n => n.axon && n.hotkey !== gateway.address && (minerAllow.size === 0 || minerAllow.has(n.hotkey)))
 
+// TEST-ONLY FAULT INJECTION (used by `flux demo --multi` to show a misbehaving gateway being caught):
+//   FLUX_FAULT=skip:<miner hotkey>      never send that miner requests (starvation)
+//   FLUX_FAULT=withhold:<miner hotkey>  call it, but publish no receipt for it (withholding)
+const fault = /^(skip|withhold):(\w{46,48})$/.exec(process.env.FLUX_FAULT ?? '')
+if (process.env.FLUX_FAULT && !fault) throw new Error('FLUX_FAULT must be skip:<hotkey> or withhold:<hotkey>')
+if (fault) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will ${fault[1] === 'skip' ? 'never call' : 'withhold receipts for'} miner ${fault[2]} !!!`)
+
 // ---- payments: test-TAO deposits and gamma spent at this service, from finalized blocks ----
 await watchPayments(api, db, { billingAddress: billing.address, serviceHotkey: gateway.address, netuid }, (kind, who, amt) =>
   console.log(kind === 'tao' ? `credited deposit ${raoToTao(amt)} TAO from ${who.slice(0, 8)}…` : `credited ${amt / 1e9} gamma spent at this service by hotkey ${who.slice(0, 8)}…`))
@@ -108,7 +115,8 @@ async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?
   if (!reserve(db, key.customer_address, price)) return { status: 402, body: isGammaAccount(key.customer_address) ? { error: 'insufficient_balance', spend_gamma_at: gateway.address, netuid, price_gamma: String(price / 1e9) } : { error: 'insufficient_balance', deposit_to: billing.address, price_tao: raoToTao(price) } }
   const requestId = randomId('req')
   const body = Buffer.from(JSON.stringify({ request_id: requestId, text: request.text }))
-  const results = await Promise.all(ms.map(m => callMiner(m, requestId, body, request)))
+  const called = fault?.[1] === 'skip' ? ms.filter(m => m.hotkey !== fault[2]) : ms
+  const results = await Promise.all(called.map(m => callMiner(m, requestId, body, request)))
   const winner = results.filter(r => r.check.pass).sort((a, b) => b.check.score - a.check.score || a.latency - b.latency)[0]
   const paid = !!winner
   if (paid) settle(db, key.customer_address, price); else refund(db, key.customer_address, price)
@@ -116,14 +124,14 @@ async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?
   const receipts: Receipt[] = results.map(r => signReceipt(gateway, {
     v: 1, request_id: requestId, chain: genesis, netuid, gateway_hotkey: gateway.address, miner_hotkey: r.miner.hotkey, miner_uid: r.miner.uid,
     request_sha256: sha256Hex(body), response_sha256: r.raw ? sha256Hex(r.raw) : null, miner_signature: r.sig ?? null,
-    status: r.status, pass: r.check.pass, score: r.check.score, reason: r.check.reason, latency_ms: r.latency, chosen: r === winner, paid, ts,
+    status: r.status, pass: r.check.pass, score: r.check.score, reason: r.check.reason, latency_ms: r.latency, chosen: r === winner, paid, payment: isGammaAccount(key.customer_address) ? 'gamma' : 'transfer', ts,
   }))
   const expires = Math.floor(Date.now() / 1000) + cfg.gateway.auditRetentionSec
   db.exec('BEGIN')
   try {
     db.prepare('INSERT INTO requests (request_id, key_id, idempotency_key, status, charged_rao, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, key.id, idemKey ?? null, paid ? 'answered' : 'no_passing_answer', paid ? price : 0, ts)
     const insR = db.prepare('INSERT INTO receipts (request_id, miner_hotkey, json) VALUES (?, ?, ?)')
-    for (const r of receipts) insR.run(requestId, r.miner_hotkey, JSON.stringify(r))
+    for (const r of receipts) if (!(fault?.[1] === 'withhold' && r.miner_hotkey === fault[2])) insR.run(requestId, r.miner_hotkey, JSON.stringify(r))
     if (cfg.gateway.auditRetentionSec > 0) {
       const insA = db.prepare('INSERT INTO audit (request_id, miner_hotkey, body, expires_at) VALUES (?, ?, ?, ?)')
       insA.run(requestId, '', body.toString('utf8'), expires)

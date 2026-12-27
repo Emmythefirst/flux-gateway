@@ -5,6 +5,7 @@ import { stringToU8a, u8aToHex } from '@polkadot/util'
 import { canonicalJson, verifySr25519, type KeyringPair } from './crypto.ts'
 
 export type CallStatus = 'ok' | 'timeout' | 'error' | 'bad_signature'
+export type PaymentKind = 'transfer' | 'gamma'
 
 export interface ReceiptBody {
   v: 1
@@ -30,6 +31,9 @@ export interface ReceiptBody {
   chosen: boolean
   /** The customer was charged for this request (some answer passed). Only paid traffic earns rewards. */
   paid: boolean
+  /** How the customer paid: 'gamma' (spent on chain; the burned alpha is real cost) or 'transfer' (test TAO
+   *  sent to the gateway's billing address, i.e. to the operator; self-paid traffic costs only fees). */
+  payment: PaymentKind
   /** ISO-8601 time the gateway finished the request. */
   ts: string
 }

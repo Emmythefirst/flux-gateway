@@ -123,7 +123,10 @@ async function build(ctx: DashboardContext) {
 
   // the validator's own status file, when it runs alongside (same FLUX_HOME)
   const statusFile = join(fluxHome(), 'validator-status.json')
-  const vs = existsSync(statusFile) ? JSON.parse(readFileSync(statusFile, 'utf8')) : null
+  const vsAll = existsSync(statusFile) ? JSON.parse(readFileSync(statusFile, 'utf8')) : null
+  // the validator may score several gateways: use this gateway's own entry, keep top-level fields (set, weightsTx)
+  const mine = vsAll?.gateways?.find((g: any) => g.hotkey === ctx.serviceHotkey)
+  const vs = vsAll ? { ...vsAll, ...(mine ? { trustGateway: mine.trusted, gatewayDisagreements: mine.gatewayDisagreements, crossCheckMismatches: mine.crossCheckMismatches, withholdingVerdict: mine.withholdingVerdict, verifiedReceipts: mine.verifiedReceipts, rejectedReceipts: mine.rejectedReceipts, coverage: mine.coverage } : {}) } : null
   const lastUpdate = weightsFrom ? Number(((await q.lastUpdate(netuid)).toJSON() as number[])[weightsFrom.uid] ?? 0) : null
 
   // ---- the latest run, told as one story: request in, both answers, the check, the charge, the weights ----
@@ -190,7 +193,8 @@ async function build(ctx: DashboardContext) {
         : vs.gatewayDisagreements > 0 ? `${vs.gatewayDisagreements} audit disagreement${vs.gatewayDisagreements > 1 ? 's' : ''}`
         : vs.crossCheckMismatches?.length ? 'Receipts contradict hidden tests'
         : vs.withholdingVerdict?.persistent?.length ? `${vs.withholdingVerdict.persistent.length} receipt${vs.withholdingVerdict.persistent.length > 1 ? 's' : ''} withheld`
-        : vs.withholdingVerdict?.distrust ? 'Receipts repeatedly missing' : 'Receipts rejected') : null,
+        : vs.withholdingVerdict?.distrust ? 'Receipts repeatedly missing'
+        : vs.coverage?.distrust ? 'Leaving miners out of requests' : 'Receipts rejected') : null,
     },
   }
 }

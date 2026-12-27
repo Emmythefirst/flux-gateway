@@ -16,7 +16,13 @@ export interface FluxConfig {
   keys: Record<'ownerCold' | 'ownerHot' | 'validatorCold' | 'validatorHot' | 'minerGoodCold' | 'minerGoodHot' | 'minerBadCold' | 'minerBadHot' | 'customer' | 'billing' | 'oracle', string>
   gateway: { port: number; priceRao: number; priceGamma: number; publicUrl?: string; minerTimeoutMs: number; auditRetentionSec: number; rateLimit: { capacity: number; refillPerSec: number } }
   miners: { axonIp: string; goodPort: number; badPort: number }
-  validator: { intervalSec: number; sampleRate: number; crossCheckTolerance: number }
+  validator: {
+    intervalSec: number; sampleRate: number; crossCheckTolerance: number
+    /** How much a paid request counts by payment kind. Default: transfers count on the local chain only. */
+    paymentWeights?: { gamma: number; transfer: number }
+    /** Gateways whose receipts this validator scores from (each trusted separately). Default: the local gateway. */
+    gateways?: string[]
+  }
   /** LOCAL ONLY: the simulated TAO/USD price the dev oracle feeds, in US dollars. */
   localTaoUsd: number
   /** LOCAL ONLY: keep commit-reveal ON (needs live drand) and run tempo 100, like testnet's 99. */
