@@ -29,7 +29,8 @@ npm run flux -- demo                  # paid with test TAO and an API key
 npm run flux -- demo --gamma          # paid with gamma by a customer using the official btcli (run `npm run py:setup` once)
 npm run flux -- demo --commit-reveal  # with commit-reveal on, as CI runs it (needs live drand)
 npm run flux -- demo --hosted         # Flux as a validator's service on a subnet another team owns
-npm test                              # 48 unit tests, including interop with the official Python SDK
+npm run flux -- demo --multi          # two gateways, one starving the best miner: caught, dropped, rewards keep flowing
+npm test                              # 68 unit tests, including parity with the official Python SDK
 ```
 
 Ports used: 9944/9945 (chain), 8080 (gateway and dashboard), 8091/8092 (miners). npm may warn that
@@ -49,10 +50,22 @@ local chain container, keeps its state in `.flux/demo/`, and exits non-zero if a
    in the source text.
 4. The customer gets the best passing answer and is charged only if an answer passed. Every miner
    call gets a gateway-signed receipt; miners sign their answers too.
-5. The validator sets weights **from verified, paid receipts only**. It checks each receipt's
-   signature against the chain, re-checks a sample itself, sends hidden tests, and compares each
-   miner's own call log with the receipts. If any of these contradicts the receipts, it sets no
-   weights. It never lets them add to a miner's score.
+5. The validator sets weights **from verified, paid receipts only**, weighted by how the customer
+   paid (gamma burns real value and always counts; transfers to the operator count only on the local
+   chain). It can score from **several gateways**, trusting each separately. A gateway is dropped if
+   any check fails:
+   - its signer isn't allowed by the chain
+   - a sampled re-check disagrees
+   - miners' own call logs show withheld receipts
+   - its receipts show it left a miner out (starvation)
+   - its receipts contradict the validator's hidden tests
+
+   The checks never add to a miner's score.
+
+Validators written in Python can verify a gateway and get the same weights with
+[`python/flux_verify`](python/flux_verify/__init__.py) (`python -m flux_verify --gateway URL --netuid N`).
+Subnets without a single checkable answer can use the consensus checker; see
+[docs/writing-checkers.md](docs/writing-checkers.md).
 
 ## What's real vs local-only
 
@@ -62,13 +75,15 @@ local chain container, keeps its state in `.flux/demo/`, and exits non-zero if a
 | Test TAO deposits, credited only from finalized blocks | **Dev keys** (`//Alice`, `//Flux…`): public and worthless elsewhere. Flux refuses them on other networks |
 | btauth/1 signatures, checked against official test vectors and the official Python SDK | **Tempo 100 in CI** (testnet uses 99). The chain reveals a timelocked commit only during one epoch; the localnet default (tempo 10) makes that window 2.5 s, too short for drand to arrive. Tempo 100 gives about 25 s |
 | Commit-reveal weights: a timelocked commit the chain reveals itself once the drand round arrives, proven in CI on every push | **Plain `flux demo` and `flux start` run with commit-reveal off** (an owner setting), because the local node fetches drand over the network and stalls on slow connections |
-| Gamma: `set_service`, mint, spend, `GammaSpent`, and btcli discovery and calls | **The TAO/USD price for gamma is simulated** by a dev oracle; testnet has a real one |
+| Gamma: `set_service`, mint, spend, `GammaSpent`, and btcli discovery and calls | **The TAO/USD price for gamma is simulated** by a dev oracle; testnet has a real one. **Transfer-paid requests count towards weights** only on the local chain; on real networks only gamma-paid ones do by default |
 | Incentive: the chain's own Yuma consensus output | **Sudo for local setup** (freeze window, gamma switch, oracle); testnet doesn't need it |
 
 Details, including what an attacker could still do: [docs/real-vs-simulated.md](docs/real-vs-simulated.md).
 
 ## More
 
+- What a dishonest gateway, owner or miner can still do: [docs/real-vs-simulated.md](docs/real-vs-simulated.md#still-trusted-and-what-an-attacker-could-still-do)
+- Writing a checker, including for AI output: [docs/writing-checkers.md](docs/writing-checkers.md)
 - Paying with gamma and the services standard: [docs/gamma-and-services.md](docs/gamma-and-services.md)
 - Testnet plan, test TAO costs, and running on a Track 1 team's subnet: [docs/testnet-plan.md](docs/testnet-plan.md)
 - Demo video script: [docs/demo-script.md](docs/demo-script.md) · Go-to-market: [docs/go-to-market.md](docs/go-to-market.md)

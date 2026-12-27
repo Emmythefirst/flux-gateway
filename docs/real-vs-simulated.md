@@ -56,28 +56,59 @@ Flux runs against a real subtensor node. Nothing on the chain side is mocked.
 
 ## Still trusted, and what an attacker could still do
 
-- **Withholding receipts is detected.** Each miner logs every request it answers, together with
-  the gateway's btauth/1 signature over that request, so a miner cannot invent calls to frame the
-  gateway. The validator fetches each miner's log (btauth/1, permitted validators only), checks
-  every signature against the subnet owner hotkey, and compares the calls with the published
-  receipts (calls younger than 15 seconds are skipped).
-  A single gap does **not** drop all weights:
-  1. The validator re-fetches each missing receipt by request id, 3 times with backoff
-     (1 s, 2 s, 4 s). A receipt that turns up counts. Lag and network blips end here.
-  2. A gap that survives the retries is a strike. It is cleared if the receipt appears later.
-  3. The gateway is distrusted, and no weights are set, only if the **same** receipt is still
-     missing on 2 separate checks (persistent), or if gaps survive retries in **3 different
-     epochs** within the last 10 (repeated). All four numbers are configurable.
-  In the demo the real check runs on the live logs. The *attacks* are simulated: one receipt is
-  removed from the gateway's list. As a transient gap, the retry fetches it from the gateway and
-  nobody is distrusted. As persistent withholding (the gateway keeps hiding it), the first check
-  only watches, and the second distrusts the gateway.
-- Still open: a gateway that never calls a miner at all (routes every request to others) leaves
-  no trace in that miner's log. Hidden tests would show the miner is good, but it earns nothing
-  from receipts. A gateway could also sign a failing "timeout" receipt for a call it never made;
-  that drags the miner's receipt score down, and the hidden-test cross-check flags it once the gap
-  exceeds the tolerance (0.5).
-- An owner can pay for its own traffic to steer rewards. That costs real TAO for every paid request,
-  and the receipts must still carry real, miner-signed answers that pass the check.
+Flux's validator scores miners from gateway receipts, so the question is what a dishonest gateway,
+owner or miner can still do. Each check below runs **per gateway**: a validator can score from
+several gateways (`validator.gateways`), and one that fails a check is dropped while the others
+keep counting (`flux demo --multi`, run in CI).
+
+**Who may sign receipts.** Decided by the chain, never the gateway: the subnet owner hotkey, or a
+hotkey that holds a validator permit **and** has published a service on the subnet. So any
+validator can run its own Flux gateway, and the owner doesn't have to be the only one.
+
+**Self-paid traffic.** Weights are a *mean* score per miner over paid requests, and every request
+goes to every miner, so sending more traffic doesn't by itself shift the split between honest
+miners. The risk is *crafted* requests (inputs a colluding miner knows how to answer), paid for by
+the operator to its own billing address. So each receipt records, signed, how the customer paid:
+- **gamma:** spending gamma burns alpha, and that value goes to alpha holders, not the operator.
+  Always counts.
+- **transfer:** test TAO sent to the gateway's billing address, so self-payment costs only fees.
+  Counts on the local chain, and **not at all** on any real network by default
+  (`validator.paymentWeights`).
+Crafted traffic big enough to matter also shows up as a contradiction with the validator's own
+hidden tests (tolerance 0.5), which distrusts the gateway.
+
+**Starving a miner.** A gateway must send every request to every eligible miner, and its own signed
+receipts show whom it called. A request with no receipt for an eligible miner (one seen serving for
+longer than 20 seconds) is a coverage gap. Unpaid requests count too, because skipping the best
+miner makes requests fail. The gateway is distrusted once one miner is left out of 3 requests, or
+gaps appear in 3 of the last 10 epochs. The multi-gateway demo shows this end to end.
+
+**Withholding receipts.** Each miner logs every request it answers, with the gateway's btauth/1
+signature over that request, so a miner can't invent calls to frame the gateway. The validator
+compares those logs with the published receipts. A gap first triggers 3 re-fetches with backoff
+(1 s, 2 s, 4 s). Only a gap that survives is a strike, and the gateway is distrusted only if the
+same receipt is still missing on 2 checks, or gaps survive in 3 epochs within the last 10.
+
+**Lying about scores.** The validator re-checks a sample of answers itself (raw bodies from the
+audit endpoint, matched to the receipts' hashes) and compares the receipts' view of each miner with
+its own hidden tests.
+
+**Other validators.** Yuma consensus averages every validator's weights, so Flux matters most when
+several validators use the receipts. Receipts are public and checkable against the chain. Python
+validators can use `python/flux_verify`, which verifies a gateway's receipts with the official SDK
+and returns the same weights as the TypeScript validator (parity-tested, and checked live in
+`flux demo`). It checks receipts only; the miner-log, coverage and hidden-test checks need access
+to the miners.
+
+**Still open:**
+- A gateway can sign a failing "timeout" receipt for a call it never made. That lowers the miner's
+  receipt score, and the hidden-test cross-check catches it only once the difference exceeds 0.5.
+- Consensus checkers fail if most miners are wrong in the same way; hidden tests with known answers
+  are the backstop. See [writing-checkers.md](writing-checkers.md).
+- With very many miners, calling every miner for every request is costly. Sampling miners by a hash
+  of the request (which a validator can recompute) is the natural extension, but a gateway that can
+  choose request ids could grind for a favourable sample. Not built.
+- Gamma-paid traffic still lets someone who is willing to burn value buy influence, in proportion to
+  what they burn.
 - The audit endpoint keeps raw request and response bodies for one hour (configurable, or 0 to turn
-  it off), so validators can re-check samples. That is customer data held for a short time.
+  it off), so validators can re-check samples. That's customer data held for a short time.
