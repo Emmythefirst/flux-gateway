@@ -21,7 +21,10 @@ export interface DashboardContext {
   ws: string
   neurons: () => Neuron[]
   miners: () => Neuron[]
+  /** The latest answered run's raw bodies, kept in memory by the gateway (the audit store keeps only a sample). */
+  latestRun: () => LatestRun | null
 }
+export interface LatestRun { requestId: string; request: string; responses: Map<string, string> }
 
 const short = (s: string) => (s.length > 14 ? `${s.slice(0, 6)}…${s.slice(-4)}` : s)
 
@@ -130,12 +133,14 @@ async function build(ctx: DashboardContext) {
   const lastUpdate = weightsFrom ? Number(((await q.lastUpdate(netuid)).toJSON() as number[])[weightsFrom.uid] ?? 0) : null
 
   // ---- the latest run, told as one story: request in, both answers, the check, the charge, the weights ----
-  // Bodies come from the gateway's short-lived audit store (kept so validators can re-check samples);
-  // after it expires the run is still shown, from receipts and hashes only.
+  // Bodies come from the gateway's memory (latest run only, never written to disk for this), else from the
+  // audit store if this request was sampled; otherwise the run is shown from receipts and hashes only.
   let live: unknown = null
   const latest = (db.prepare("SELECT request_id, key_id, charged_rao, created_at FROM requests WHERE status = 'answered' ORDER BY created_at DESC LIMIT 1").get() as { request_id: string; key_id: string; charged_rao: number; created_at: string } | undefined)
   if (latest) {
-    const bodies = new Map((db.prepare('SELECT miner_hotkey, body FROM audit WHERE request_id = ?').all(latest.request_id) as { miner_hotkey: string; body: string }[]).map(r => [r.miner_hotkey, r.body]))
+    const mem = ctx.latestRun()
+    const bodies = mem?.requestId === latest.request_id ? new Map([['', mem.request], ...mem.responses])
+      : new Map((db.prepare('SELECT miner_hotkey, body FROM audit WHERE request_id = ?').all(latest.request_id) as { miner_hotkey: string; body: string }[]).map(r => [r.miner_hotkey, r.body]))
     const parse = (s?: string) => { try { return s ? JSON.parse(s) : null } catch { return null } }
     const uidOf = new Map(neurons.map(n => [n.hotkey, n.uid]))
     const rs = receiptsFor(latest.request_id)
@@ -190,7 +195,7 @@ async function build(ctx: DashboardContext) {
       verifiedReceipts: vs?.verifiedReceipts ?? null,
       rejectedReceipts: vs?.rejectedReceipts ?? null,
       note: vs ? (vs.trustGateway !== false ? null
-        : vs.gatewayDisagreements > 0 ? `${vs.gatewayDisagreements} audit disagreement${vs.gatewayDisagreements > 1 ? 's' : ''}`
+        : vs.gatewayDisagreements > 0 ? `${vs.gatewayDisagreements} failed audit${vs.gatewayDisagreements > 1 ? 's' : ''}`
         : vs.crossCheckMismatches?.length ? 'Receipts contradict hidden tests'
         : vs.withholdingVerdict?.persistent?.length ? `${vs.withholdingVerdict.persistent.length} receipt${vs.withholdingVerdict.persistent.length > 1 ? 's' : ''} withheld`
         : vs.withholdingVerdict?.distrust ? 'Receipts repeatedly missing'

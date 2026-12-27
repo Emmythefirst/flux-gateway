@@ -46,6 +46,10 @@ CREATE TABLE IF NOT EXISTS audit (       -- raw bodies kept briefly so validator
   expires_at INTEGER NOT NULL,
   PRIMARY KEY (request_id, miner_hotkey)
 );
+CREATE TABLE IF NOT EXISTS audit_pending (  -- requests whose audit sample isn't decided yet
+  request_id TEXT PRIMARY KEY,
+  block INTEGER NOT NULL              -- the block the request was handled at (the decision uses block + 2)
+);
 CREATE TABLE IF NOT EXISTS gamma_totals (   -- last GammaSpent total read per spending hotkey
   hotkey TEXT PRIMARY KEY,
   total INTEGER NOT NULL,             -- gamma units (10^9 per gamma = per US dollar)

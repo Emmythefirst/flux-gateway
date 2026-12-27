@@ -60,7 +60,7 @@ export async function demo(payment: 'tao' | 'gamma' = 'tao', opts: { commitRevea
   process.env.FLUX_HOME = join(process.env.FLUX_HOME ?? '.flux', 'demo')
   rmSync(fluxHome(), { recursive: true, force: true })
   const base = defaultConfig()
-  saveConfig({ ...base, localCommitReveal: cr, validator: { ...base.validator, sampleRate: 1, intervalSec: 3 } }) // audit every paid request
+  saveConfig({ ...base, localCommitReveal: cr, gateway: { ...base.gateway, auditRate: 1 }, validator: { ...base.validator, sampleRate: 1, intervalSec: 3 } }) // keep and audit every request
   const cfg = loadConfig()
   await cryptoReady()
   say(c.bold(`Flux demo: fresh local chain, all five loop steps, paid with ${payment === 'tao' ? 'test TAO (API key)' : 'gamma via the official btcli'}, commit-reveal ${cr ? 'ON (timelock + drand, auto-revealed by the chain)' : 'off'}`))
@@ -238,8 +238,10 @@ export async function demo(payment: 'tao' | 'gamma' = 'tao', opts: { commitRevea
         check(!!rev && reveal.block > commit.block && roundThen >= commit.round, `block ${reveal.block}: the chain decrypted and applied the weights by itself (${reveal.block - commit.block} blocks after the commit, drand round ${roundThen} >= ${commit.round}): ${JSON.stringify(rev)}`)
       } else check(false, `weights were NOT revealed${rev ? ' (no TimelockedWeightsRevealed event found)' : ' within 300 s'}; drand lastStoredRound now ${await lastRound()}${commit ? `, commit round ${commit.round}` : ''}; see the chain's "Drand" log lines`)
     }
-    const audit = existsSync(join(fluxHome(), 'logs', 'validator.log')) && readFileSync(join(fluxHome(), 'logs', 'validator.log'), 'utf8').includes(`audit ${out.request_id}: agree`)
-    check(audit && set?.trustGateway === true && set?.rejectedReceipts === 0, `validator re-checked this answer itself (audit: agree), hidden tests agree with the receipts, 0 receipts rejected`)
+    // the audit waits until the block that decides the sample is final (receipt block + 60 here, ~15 s)
+    const vlog = join(fluxHome(), 'logs', 'validator.log')
+    const audit = await until(async () => (existsSync(vlog) && readFileSync(vlog, 'utf8').includes(`audit ${out.request_id}: agree`)) || undefined, 60_000, 1000)
+    check(!!audit && set?.trustGateway === true && set?.rejectedReceipts === 0, `validator re-checked this answer itself once a later block sampled it (audit: agree), hidden tests agree with the receipts, 0 receipts rejected`)
     // withholding check: each miner's own signed log vs the receipts the gateway published
     const logs = await until(async () => {
       const s = readStatus()

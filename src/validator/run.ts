@@ -2,7 +2,9 @@
 // any of them. For EACH gateway, separately:
 //   - trust its signing hotkey only if the CHAIN allows it to run a service here (subnet owner hotkey,
 //     or a validator-permit hotkey with a published service), and verify every receipt's signatures
-//   - re-check a sample of its answers (raw bodies from its audit endpoint, matched to receipt hashes)
+//   - re-check exactly the requests a later block's hash sampled (raw bodies from its audit endpoint,
+//     matched to receipt hashes); a sampled request whose bodies are gone, or a receipt naming a
+//     backdated block, is a failed audit
 //   - compare each miner's own signed call log with its receipts (withholding), with retries
 //   - check that every request it handled went to every eligible miner (coverage / starvation)
 //   - compare what its receipts say about each miner with this validator's own hidden tests
@@ -13,13 +15,14 @@ import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { loadConfig, fluxHome } from '../core/config.ts'
 import { cryptoReady, keyFromUri, sha256Hex, verifySr25519, randomId, canonicalJson } from '../core/crypto.ts'
-import { connect, metagraph, ownerHotkey, send, st, stx, bestBlock, chainId, trustedServiceHotkey, type Neuron } from '../core/chain.ts'
+import { connect, metagraph, ownerHotkey, send, st, stx, bestBlock, chainId, trustedServiceHotkey, blockTimestamp, type Neuron } from '../core/chain.ts'
 import { sign as btSign } from '../core/btauth.ts'
 import { verifyReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt } from '../core/receipts.ts'
 import { weightsFromReceipts, crossCheck, means, tallyReceipts, paymentWeightsFor, type ScoreTally } from '../core/weights.ts'
 import { findGaps, retryMissing, WithholdingTracker, type MinerLogEntry } from '../core/minerlog.ts'
 import { findCoverageGaps, CoverageTracker, DEFAULT_COVERAGE_POLICY } from '../core/coverage.ts'
 import { judgeFailures, type Observation } from '../core/failures.ts'
+import { auditTiming, isSampled, checkReceiptBlock } from '../core/audit-sample.ts'
 import { invoiceChecker } from '../examples/invoice/checker.ts'
 import { runChecker } from '../checker/types.ts'
 import { generateInvoice } from '../examples/invoice/invoice.ts'
@@ -34,6 +37,9 @@ const thisChain = await chainId(api)
 const paymentWeights = paymentWeightsFor(cfg.network, cfg.validator.paymentWeights)
 const gatewayUrls = process.env.FLUX_GATEWAY_URL ? [process.env.FLUX_GATEWAY_URL] : (cfg.validator.gateways ?? [`http://127.0.0.1:${cfg.gateway.port}`])
 const log = (...a: unknown[]) => console.log(...a)
+const timing = auditTiming(cfg.network)
+const blockTimes = new Map<number, number>()
+const blockTime = async (n: number) => { let t = blockTimes.get(n); if (t === undefined) { t = await blockTimestamp(api, n); blockTimes.set(n, t); if (blockTimes.size > 5000) blockTimes.delete(blockTimes.keys().next().value!) } return t }
 
 const WINDOW = 500
 const WITHHOLD_GRACE_MS = 15_000
@@ -53,7 +59,9 @@ class Gateway {
   all: Receipt[] = []                    // every verified receipt kept for coverage (bounded)
   published: Pick<Receipt, 'request_id' | 'miner_hotkey' | 'request_sha256'>[] = []
   audited = new Set<string>()
-  disagreements = 0
+  auditRate: number | null = null        // share of requests whose bodies it says it keeps (from /v1/info)
+  disagreements = 0                      // failed audits: wrong verdicts, missing bodies, backdated blocks
+  auditFailures: { request_id: string; why: string }[] = []
   rejected = 0
   withholding = new WithholdingTracker()
   coverage = new CoverageTracker()
@@ -74,10 +82,11 @@ async function pullMinerLog(m: Neuron): Promise<boolean> {
   return true
 }
 
-async function auditOne(g: Gateway, r: Receipt, ours: Receipt[]): Promise<'agree' | 'disagree' | 'unavailable'> {
+async function auditOne(g: Gateway, r: Receipt, ours: Receipt[]): Promise<'agree' | 'disagree' | 'missing' | 'unreachable'> {
   const target = `/v1/audit/${encodeURIComponent(r.request_id)}`
   const res = await fetch(g.url + target, { headers: btSign(me, { method: 'GET', target, body: new Uint8Array(), receiver: r.gateway_hotkey }) }).catch(() => null)
-  if (!res?.ok) return 'unavailable'
+  if (res?.status === 404) return 'missing'
+  if (!res?.ok) return 'unreachable'
   const a: any = await res.json()
   if (sha256Hex(a.request_body ?? '') !== r.request_sha256) return 'disagree'
   const request = { text: JSON.parse(a.request_body).text }
@@ -121,6 +130,7 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
   if (!g.hotkey) {
     const info: any = await fetch(`${g.url}/v1/info`).then(r => r.json()).catch(() => null)
     if (info?.gateway_hotkey) g.hotkey = info.gateway_hotkey
+    if (typeof info?.audit_rate === 'number') g.auditRate = info.audit_rate
   }
   const status: any = { url: g.url, hotkey: g.hotkey || null }
   if (!g.hotkey) return { ...status, trusted: false, reason: 'gateway unreachable' }
@@ -144,16 +154,25 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     g.all.splice(0, Math.max(0, g.all.length - 5 * WINDOW))
   }
 
-  // 2. audit a sample of paid requests
+  // 2. audit exactly the paid requests a later block's hash sampled (core/audit-sample.ts). Waits until
+  //    the deciding block is final; checks first that the receipt didn't name a backdated block.
+  const fail = (id: string, why: string) => { g.disagreements++; g.auditFailures.push({ request_id: id, why }); g.auditFailures.splice(0, Math.max(0, g.auditFailures.length - 20)); log(`[${g.url}] audit ${id}: FAILED, ${why}`) }
   const byReq = new Map<string, Receipt[]>()
   for (const r of g.window) byReq.set(r.request_id, [...(byReq.get(r.request_id) ?? []), r])
+  const final = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber()
   for (const [id, rs] of byReq) {
     if (g.audited.has(id) || !rs[0].paid) continue
+    const block = rs[0].block
+    if (!Number.isInteger(block) || rs.some(r => r.block !== block)) { g.audited.add(id); fail(id, 'receipts name no block or different blocks'); continue }
+    if (block + timing.delayBlocks > final) continue // not decided yet
     g.audited.add(id)
-    if (Math.random() > cfg.validator.sampleRate) continue
+    const when = checkReceiptBlock(await blockTime(block), rs[0].ts, timing)
+    if (!when.ok) { fail(id, `receipt ${when.why}`); continue }
+    if (!isSampled((await api.rpc.chain.getBlockHash(block + timing.delayBlocks)).toHex(), id, cfg.validator.sampleRate)) continue
     const verdict = await auditOne(g, rs[0], rs)
-    if (verdict === 'disagree') g.disagreements++
-    log(`[${g.url}] audit ${id}: ${verdict}`)
+    if (verdict === 'unreachable') { g.audited.delete(id); continue } // try again next tick
+    if (verdict === 'agree') log(`[${g.url}] audit ${id}: agree`)
+    else fail(id, verdict === 'missing' ? 'sampled for audit but its bodies are gone' : 'bodies or verdicts differ from the receipts')
   }
 
   // 3. withholding: calls each miner proves this gateway made vs receipts it published (with retries)
@@ -199,7 +218,8 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
 
   const problems = [
     !trust.ok && `not allowed to run a service on chain (${trust.why})`,
-    g.disagreements > 0 && `${g.disagreements} audit disagreement(s)`,
+    g.auditRate !== null && g.auditRate < cfg.validator.sampleRate && `keeps bodies for only ${g.auditRate * 100}% of requests, below the ${cfg.validator.sampleRate * 100}% this validator audits`,
+    g.disagreements > 0 && `${g.disagreements} failed audit(s): ${[...new Set(g.auditFailures.map(f => f.why))].join(', ')}`,
     mismatches.length > 0 && `receipts contradict hidden tests for ${mismatches.length} miner(s)`,
     withholding.distrust && `withholding: ${withholding.reason}`,
     coverage.distrust && `starving miners: ${coverage.reason}`,
@@ -208,7 +228,7 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
   if (problems.length) log(`[${g.url}] DISTRUSTED: ${problems.join('; ')}`)
   return {
     ...status, trusted: problems.length === 0, reason: problems.join('; ') || 'all checks passed',
-    gatewayDisagreements: g.disagreements, crossCheckMismatches: mismatches, rejectedReceipts: g.rejected,
+    gatewayDisagreements: g.disagreements, auditFailures: g.auditFailures, auditRate: g.auditRate, crossCheckMismatches: mismatches, rejectedReceipts: g.rejected,
     verifiedReceipts: g.window.length, receiptIds: [...new Set(g.window.map(r => r.request_id))],
     withholding: gaps, withholdingVerdict: withholding, coverage: coverage, phantom, failureReceiptsCounted: judged.counted, failureReceiptsExcluded: judged.excluded.size,
   }

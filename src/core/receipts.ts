@@ -27,6 +27,9 @@ export interface ReceiptBody {
   score: number
   reason: string
   latency_ms: number
+  /** Best block when the gateway signed this receipt. Block + delay decides whether the bodies are kept for
+   *  audit (core/audit-sample.ts); validators check the block's timestamp against ts so it can't be backdated. */
+  block: number
   /** This miner's answer was the one returned to the customer. */
   chosen: boolean
   /** The customer was charged for this request (some answer passed). Only paid traffic earns rewards. */

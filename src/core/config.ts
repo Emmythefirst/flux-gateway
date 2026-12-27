@@ -14,10 +14,17 @@ export interface FluxConfig {
    * worthless anywhere else. For testnet, put real secrets in env vars (FLUX_KEY_<ROLE>), never here.
    */
   keys: Record<'ownerCold' | 'ownerHot' | 'validatorCold' | 'validatorHot' | 'minerGoodCold' | 'minerGoodHot' | 'minerBadCold' | 'minerBadHot' | 'customer' | 'billing' | 'oracle', string>
-  gateway: { port: number; priceRao: number; priceGamma: number; publicUrl?: string; minerTimeoutMs: number; auditRetentionSec: number; rateLimit: { capacity: number; refillPerSec: number } }
+  gateway: { port: number; priceRao: number; priceGamma: number; publicUrl?: string; minerTimeoutMs: number
+    /** Share of requests whose raw bodies are kept for audit (decided by a later block's hash); the rest are deleted within seconds. */
+    auditRate: number
+    /** How long the sampled bodies are kept. */
+    auditRetentionSec: number; rateLimit: { capacity: number; refillPerSec: number } }
   miners: { axonIp: string; goodPort: number; badPort: number }
   validator: {
-    intervalSec: number; sampleRate: number; crossCheckTolerance: number
+    intervalSec: number
+    /** Share of a gateway's requests this validator audits. The gateway must keep at least this share (its auditRate). */
+    sampleRate: number
+    crossCheckTolerance: number
     /** How much a paid request counts by payment kind. Default: transfers count on the local chain only. */
     paymentWeights?: { gamma: number; transfer: number }
     /** Gateways whose receipts this validator scores from (each trusted separately). Default: the local gateway. */
@@ -55,10 +62,10 @@ export function defaultConfig(): FluxConfig {
       customer: '//FluxCustomer', billing: '//FluxGatewayBilling',
       oracle: '//FluxOracle', // LOCAL ONLY: feeds a simulated TAO/USD price (testnet has a real oracle)
     },
-    gateway: { port: 8080, priceRao: 10_000_000, priceGamma: 10_000_000, minerTimeoutMs: 5000, auditRetentionSec: 3600, rateLimit: { capacity: 10, refillPerSec: 1 } },
+    gateway: { port: 8080, priceRao: 10_000_000, priceGamma: 10_000_000, minerTimeoutMs: 5000, auditRate: 0.2, auditRetentionSec: 3600, rateLimit: { capacity: 10, refillPerSec: 1 } },
     // The chain rejects exactly 127.0.0.1 as an axon IP; 127.0.0.2 is still loopback on Linux.
     miners: { axonIp: '127.0.0.2', goodPort: 8091, badPort: 8092 },
-    validator: { intervalSec: 5, sampleRate: 0.5, crossCheckTolerance: 0.5 },
+    validator: { intervalSec: 5, sampleRate: 0.2, crossCheckTolerance: 0.5 },
     localTaoUsd: 400,
     localCommitReveal: false,
     service: { role: 'owner' },

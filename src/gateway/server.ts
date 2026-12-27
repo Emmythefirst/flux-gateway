@@ -23,7 +23,8 @@ import { invoiceChecker } from '../examples/invoice/checker.ts'
 import { reserve, refund, settle, balance, lookupApiKey, createApiKey, gammaAccount, isGammaAccount, gammaBalanceDoc, type ApiKeyRow } from './billing.ts'
 import { watchPayments } from './deposits.ts'
 import { servicesDocument, openApiSpec, pricingDocument } from './service-docs.ts'
-import { dashboardSnapshot, dashboardFile } from './dashboard.ts'
+import { dashboardSnapshot, dashboardFile, type LatestRun } from './dashboard.ts'
+import { auditTiming, decidePendingAudits } from '../core/audit-sample.ts'
 
 const cfg = loadConfig()
 if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
@@ -44,7 +45,7 @@ const genesis = await chainId(api)
 const knownGenesis = kvGet(db, 'chain.id')
 if (knownGenesis !== genesis && (knownGenesis || kvGet(db, 'chain.genesis'))) {
   console.log(`new chain instance detected: clearing deposits, credit, receipts and audit data from the old chain`)
-  db.exec("DELETE FROM deposits; DELETE FROM accounts; DELETE FROM requests; DELETE FROM receipts; DELETE FROM audit; DELETE FROM gamma_totals; DELETE FROM kv WHERE k LIKE 'deposits.%';")
+  db.exec("DELETE FROM deposits; DELETE FROM accounts; DELETE FROM requests; DELETE FROM receipts; DELETE FROM audit; DELETE FROM audit_pending; DELETE FROM gamma_totals; DELETE FROM kv WHERE k LIKE 'deposits.%';")
 }
 kvSet(db, 'chain.id', genesis)
 
@@ -64,6 +65,23 @@ const miners = () => neurons.filter(n => n.axon && n.hotkey !== gateway.address 
 const fault = /^(skip|withhold|fake-timeout):(\w{46,48})$/.exec(process.env.FLUX_FAULT ?? '')
 if (process.env.FLUX_FAULT && !fault) throw new Error('FLUX_FAULT must be skip:<hotkey>, withhold:<hotkey> or fake-timeout:<hotkey>')
 if (fault) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will ${({ skip: 'never call', withhold: 'withhold receipts for', 'fake-timeout': 'sign fake timeout receipts for' } as Record<string, string>)[fault[1]]} miner ${fault[2]} !!!`)
+
+// ---- sampled retention: bodies are kept only for requests a LATER block's hash picks for audit ----
+// Each receipt names the best block at signing; once block + delay is final, its hash decides which
+// requests keep their bodies (for validators to re-check). The rest are deleted then, within seconds.
+const timing = auditTiming(cfg.network)
+let head = (await api.rpc.chain.getHeader()).number.toNumber()
+await api.rpc.chain.subscribeNewHeads(h => { head = Math.max(head, h.number.toNumber()) })
+let deciding = false
+await api.rpc.chain.subscribeFinalizedHeads(async h => {
+  if (deciding) return
+  deciding = true
+  try {
+    const r = await decidePendingAudits(db, h.number.toNumber(), async n => (await api.rpc.chain.getBlockHash(n)).toHex(), cfg.gateway.auditRate, timing.delayBlocks)
+    if (r.kept + r.deleted) console.log(`audit sample decided: kept bodies of ${r.kept} request(s), deleted ${r.deleted}`)
+  } catch (e: any) { console.log(`audit sample: ${e?.message ?? e}`) } finally { deciding = false }
+})
+let latestRun: LatestRun | null = null // the dashboard's latest answered run, in memory only (never on disk)
 
 // ---- payments: test-TAO deposits and gamma spent at this service, from finalized blocks ----
 await watchPayments(api, db, { billingAddress: billing.address, serviceHotkey: gateway.address, netuid }, (kind, who, amt) =>
@@ -125,11 +143,11 @@ async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?
   const winner = results.filter(r => r.check.pass).sort((a, b) => b.check.score - a.check.score || a.latency - b.latency)[0]
   const paid = !!winner
   if (paid) settle(db, key.customer_address, price); else refund(db, key.customer_address, price)
-  const ts = new Date().toISOString()
+  const ts = new Date().toISOString(), block = head
   const receipts: Receipt[] = results.map(r => signReceipt(gateway, {
     v: 1, request_id: requestId, chain: genesis, netuid, gateway_hotkey: gateway.address, miner_hotkey: r.miner.hotkey, miner_uid: r.miner.uid,
     request_sha256: sha256Hex(body), response_sha256: r.raw ? sha256Hex(r.raw) : null, miner_signature: r.sig ?? null,
-    status: r.status, pass: r.check.pass, score: r.check.score, reason: r.check.reason, latency_ms: r.latency, chosen: r === winner, paid, payment: isGammaAccount(key.customer_address) ? 'gamma' : 'transfer', ts,
+    status: r.status, pass: r.check.pass, score: r.check.score, reason: r.check.reason, latency_ms: r.latency, block, chosen: r === winner, paid, payment: isGammaAccount(key.customer_address) ? 'gamma' : 'transfer', ts,
   }))
   const expires = Math.floor(Date.now() / 1000) + cfg.gateway.auditRetentionSec
   db.exec('BEGIN')
@@ -141,10 +159,12 @@ async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?
       const insA = db.prepare('INSERT INTO audit (request_id, miner_hotkey, body, expires_at) VALUES (?, ?, ?, ?)')
       insA.run(requestId, '', body.toString('utf8'), expires)
       for (const r of results) if (r.raw) insA.run(requestId, r.miner.hotkey, r.raw.toString('utf8'), expires)
+      db.prepare('INSERT INTO audit_pending (request_id, block) VALUES (?, ?)').run(requestId, block)
     }
     db.exec('COMMIT')
   } catch (e) { db.exec('ROLLBACK'); throw e }
   for (const r of results) console.log(`${requestId} uid ${r.miner.uid} ${r.status} ${r.check.pass ? 'PASS' : 'FAIL'} score=${r.check.score} ${r.latency}ms: ${r.check.reason}`)
+  if (paid) latestRun = { requestId, request: body.toString('utf8'), responses: new Map(results.filter(r => r.raw).map(r => [r.miner.hotkey, r.raw!.toString('utf8')])) }
   if (!paid) return { status: 502, body: { error: 'no_passing_answer', request_id: requestId, ...charged(key.customer_address, 0), reasons: results.map(r => ({ miner_uid: r.miner.uid, reason: r.check.reason })), receipts } }
   return { status: 200, body: { request_id: requestId, result: winner.answer, miner_hotkey: winner.miner.hotkey, miner_uid: winner.miner.uid, score: winner.check.score, ...charged(key.customer_address, price), receipts } }
 }
@@ -166,13 +186,13 @@ function hotkeyCaller(req: IncomingMessage, body: Uint8Array): string {
   return btVerify(req.headers, body, { method: req.method!, target: req.url!, self: gateway.address, trustedScheme: () => 'sr25519', nonceStore: customerNonces })
 }
 const baseUrl = cfg.gateway.publicUrl ?? `http://127.0.0.1:${cfg.gateway.port}`
-const snapshot = dashboardSnapshot({ db, api, netuid, serviceHotkey: gateway.address, role: cfg.service.role, checker: checker.name, priceRao: cfg.gateway.priceRao, priceGamma: cfg.gateway.priceGamma, ws: cfg.ws, neurons: () => neurons, miners })
+const snapshot = dashboardSnapshot({ db, api, netuid, serviceHotkey: gateway.address, role: cfg.service.role, checker: checker.name, priceRao: cfg.gateway.priceRao, priceGamma: cfg.gateway.priceGamma, ws: cfg.ws, neurons: () => neurons, miners, latestRun: () => latestRun })
 
 createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://x')
   try {
     if (req.method === 'GET' && url.pathname === '/v1/info') {
-      return send(res, 200, { netuid, gateway_hotkey: gateway.address, billing_address: billing.address, price_tao: raoToTao(cfg.gateway.priceRao), checker: checker.name, miners: miners().map(m => ({ uid: m.uid, hotkey: m.hotkey })) })
+      return send(res, 200, { netuid, gateway_hotkey: gateway.address, billing_address: billing.address, price_tao: raoToTao(cfg.gateway.priceRao), checker: checker.name, audit_rate: cfg.gateway.auditRate, audit_delay_blocks: timing.delayBlocks, miners: miners().map(m => ({ uid: m.uid, hotkey: m.hotkey })) })
     }
     if (req.method === 'GET' && url.pathname === '/v1/receipts') {
       const byId = url.searchParams.get('request_id')

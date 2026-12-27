@@ -45,6 +45,14 @@ export async function bestBlock(api: ApiPromise): Promise<number> {
   return (await api.rpc.chain.getHeader()).number.toNumber()
 }
 
+/** A block's timestamp (ms), from its timestamp.set inherent: block bodies outlive the state a non-archive node discards. */
+export async function blockTimestamp(api: ApiPromise, n: number): Promise<number> {
+  const block = await api.rpc.chain.getBlock((await api.rpc.chain.getBlockHash(n)).toHex())
+  const xt = block.block.extrinsics.find(x => x.method.section === 'timestamp' && x.method.method === 'set')
+  if (!xt) throw new Error(`block ${n} has no timestamp`)
+  return Number(xt.method.args[0].toString())
+}
+
 export async function waitBlocks(api: ApiPromise, n: number): Promise<void> {
   const target = (await bestBlock(api)) + n
   while ((await bestBlock(api)) < target) await new Promise(r => setTimeout(r, 250))

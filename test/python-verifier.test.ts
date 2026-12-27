@@ -26,7 +26,7 @@ function receipts(): Receipt[] {
       v: 1, request_id: id, chain: CHAIN, netuid: 2, gateway_hotkey: gw.address, miner_hotkey: miner.address, miner_uid: miner === good ? 2 : 3,
       request_sha256: sha256Hex(`{"text":"${id}"}`), response_sha256: sha256Hex(resp),
       miner_signature: u8aToHex(miner.sign(minerResponseMessage(id, sha256Hex(resp), gw.address))),
-      status: 'ok', pass: true, score: 1, reason: 'all checks passed', latency_ms: 40, chosen: false, paid: true, payment: 'gamma', ts: '2026-12-27T10:00:00.000Z', ...o,
+      status: 'ok', pass: true, score: 1, reason: 'all checks passed', latency_ms: 40, block: 100, chosen: false, paid: true, payment: 'gamma', ts: '2026-12-27T10:00:00.000Z', ...o,
     })
   }
   const list = [

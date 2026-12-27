@@ -42,7 +42,7 @@ export async function demoMulti(): Promise<boolean> {
   const homeA = fluxHome(), homeB = join(homeA, 'gateway-b'), homeC = join(homeA, 'gateway-c')
   const A = 'http://127.0.0.1:8080', B = 'http://127.0.0.1:8081', C = 'http://127.0.0.1:8082'
   const base = defaultConfig()
-  saveConfig({ ...base, validator: { ...base.validator, sampleRate: 1, intervalSec: 3, gateways: [A, B, C] } })
+  saveConfig({ ...base, gateway: { ...base.gateway, auditRate: 1 }, validator: { ...base.validator, sampleRate: 1, intervalSec: 3, gateways: [A, B, C] } })
   const cfg = loadConfig()
   await cryptoReady()
   say(c.bold('Flux demo: three gateways on one subnet; one starves the best miner, one fakes its failures'))

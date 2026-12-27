@@ -137,7 +137,7 @@ function AnswerColumn({ a, reference }: { a: LiveAnswer; reference: Invoice | nu
             <div className="sum-row total"><span />Total {inv.currency ?? ''}<span className="amt">{money(inv.total)}</span></div>
           </div>
         </>
-      ) : <p className="muted span-body">Answer body no longer kept (the audit window has passed). The signed receipt remains.</p>}
+      ) : <p className="muted span-body">Answer body not kept (this request wasn't sampled for audit). The signed receipt remains.</p>}
       <div className="run-meta">{a.status === 'ok' ? `${a.latencyMs} ms · score ${a.score.toFixed(2)}` : a.status} · signed {a.signature}</div>
     </div>
   )
@@ -181,7 +181,7 @@ function LiveRun({ live, explorer }: { live: Live | null; explorer: string }) {
         <div className="run-grid">
           <div className="run-col">
             <div className="eyebrow">Request in</div>
-            {live.text ? <pre className="invoice">{lines.join('\n')}</pre> : <p className="muted invoice">Request body no longer kept (the audit window has passed).</p>}
+            {live.text ? <pre className="invoice">{lines.join('\n')}</pre> : <p className="muted invoice">Request body not kept (this request wasn't sampled for audit).</p>}
             <div className="run-meta">Sent to {live.answers.length} miners, each signed with btauth/1</div>
           </div>
           {ordered.map(a => <AnswerColumn key={a.uid} a={a} reference={chosen?.answer ?? null} />)}
