@@ -153,7 +153,7 @@ function hotkeyCaller(req: IncomingMessage, body: Uint8Array): string {
   return btVerify(req.headers, body, { method: req.method!, target: req.url!, self: gateway.address, trustedScheme: () => 'sr25519', nonceStore: customerNonces })
 }
 const baseUrl = cfg.gateway.publicUrl ?? `http://127.0.0.1:${cfg.gateway.port}`
-const snapshot = dashboardSnapshot({ db, api, netuid, serviceHotkey: gateway.address, role: cfg.service.role, checker: checker.name, priceRao: cfg.gateway.priceRao, priceGamma: cfg.gateway.priceGamma, neurons: () => neurons, miners })
+const snapshot = dashboardSnapshot({ db, api, netuid, serviceHotkey: gateway.address, role: cfg.service.role, checker: checker.name, priceRao: cfg.gateway.priceRao, priceGamma: cfg.gateway.priceGamma, ws: cfg.ws, neurons: () => neurons, miners })
 
 createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://x')

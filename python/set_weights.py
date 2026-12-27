@@ -13,7 +13,7 @@ async def main(ws: str, netuid: int, weights: dict) -> None:
     hotkey = Keypair.create_from_uri(os.environ["FLUX_VALIDATOR_URI"])
     async with bt.Client(network=ws) as client:
         res = await client.execute(bt.SetWeights(netuid=netuid, weights={int(k): float(v) for k, v in weights.items()}), hotkey)
-        print(f"success={res.success} block_hash={res.block_hash}")
+        print(f"success={res.success} block_hash={res.block_hash} extrinsic_id={res.extrinsic_id}")
         if not res.success:
             sys.exit(1)
 

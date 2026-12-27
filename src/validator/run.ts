@@ -176,22 +176,39 @@ async function tick() {
     const wait = lu + Number(limit.toString()) - block
     if (myUid === undefined) status.set = 'validator not registered'
     else if (wait > 0) status.set = `rate limited: ${wait} blocks to go`
-    else if (cr.isTrue) status.set = setWithPython(uids, weights)
-    else {
-      await send(api, stx(api).setWeights(netuid, uids, weights, vkey), me, 'setWeights')
+    else if (cr.isTrue) {
+      const r = setWithPython(uids, weights)
+      status.set = r.text
+      // the SDK reports the block and "block-index" of its commit; read the tx hash while the block is fresh
+      if (r.blockHash && r.extrinsicId) {
+        const idx = Number(r.extrinsicId.split('-')[1])
+        const body = await api.rpc.chain.getBlock(r.blockHash).catch(() => null)
+        const num = body ? body.block.header.number.toNumber() : Number(r.extrinsicId.split('-')[0])
+        lastWeightsTx = { block: num, blockHash: r.blockHash, txHash: body?.block.extrinsics[idx]?.hash.toHex() ?? null, call: 'commit_timelocked_weights' }
+      }
+    } else {
+      const xt = stx(api).setWeights(netuid, uids, weights, vkey)
+      const res = await send(api, xt, me, 'setWeights')
+      const num = (await api.rpc.chain.getHeader(res.blockHash)).number.toNumber()
+      lastWeightsTx = { block: num, blockHash: res.blockHash, txHash: xt.hash.toHex(), call: 'set_weights' }
       status.set = `set at block ~${block}`
       status.onChain = (await q.weights(netuid, myUid)).toJSON()
     }
     log(`scores ${JSON.stringify(status.scores)} -> weights ${JSON.stringify(status.weights)} (${status.set})`)
   }
+  status.weightsTx = lastWeightsTx // the last weights transaction this validator sent (shown with a "View on chain" link)
   writeFileSync(join(fluxHome(), 'validator-status.json'), JSON.stringify(status, null, 2))
 }
 
+let lastWeightsTx: { block: number; blockHash: string; txHash: string | null; call: string } | null = null
+
 /** Commit-reveal path: the chain needs a timelock-encrypted commit, which the official Python SDK builds. */
-function setWithPython(uids: number[], weights: number[]): string {
+function setWithPython(uids: number[], weights: number[]): { text: string; blockHash?: string; extrinsicId?: string } {
   const py = process.env.FLUX_PYTHON ?? '.venv/bin/python'
   const r = spawnSync(py, ['-I', 'python/set_weights.py', cfg.ws, String(netuid), JSON.stringify(Object.fromEntries(uids.map((u, i) => [u, weights[i] / 65535])))], { encoding: 'utf8', env: { ...process.env, FLUX_VALIDATOR_URI: cfg.keys.validatorHot } })
-  return r.status === 0 ? `committed via Python SDK (commit-reveal on): ${r.stdout.trim().slice(0, 120)}` : `python commit failed: ${(r.stderr || r.error?.message || '').trim().slice(0, 200)}`
+  if (r.status !== 0) return { text: `python commit failed: ${(r.stderr || r.error?.message || '').trim().slice(0, 200)}` }
+  const out = r.stdout.trim()
+  return { text: `committed via Python SDK (commit-reveal on): ${out.slice(0, 120)}`, blockHash: /block_hash=(0x[0-9a-f]{64})/i.exec(out)?.[1], extrinsicId: /extrinsic_id=(\d+-\d+)/.exec(out)?.[1] }
 }
 
 log(`validator ${me.address} on netuid ${netuid}, gateway ${gatewayUrl}`)

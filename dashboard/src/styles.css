@@ -125,6 +125,10 @@ button { font: inherit; color: inherit; }
 .foot-value { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
 .foot-value.pending { font-size: 15px; font-weight: 500; display: flex; align-items: center; gap: var(--s2); padding: 6px 0; }
 .foot-note { margin-top: var(--s1); font-size: 13px; color: var(--ink-2); }
+.chain-ref { margin-top: var(--s3); display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s3); font-size: 12px; color: var(--ink-3); }
+.chain-ref .hash { font-family: var(--mono); letter-spacing: 0; }
+.chain-ref a { color: var(--accent); text-decoration: none; }
+.chain-ref a:hover { text-decoration: underline; }
 .shares { display: grid; gap: var(--s2); }
 .share { display: grid; grid-template-columns: 56px minmax(0, 1fr) 4ch; gap: var(--s3); align-items: center; font-size: 13px; }
 .share-uid { font-weight: 500; }

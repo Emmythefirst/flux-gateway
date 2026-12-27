@@ -10,14 +10,16 @@ interface Miner { uid: number; hotkey: string; calls: number; passes: number; sc
 interface LineItem { description: string; quantity: number; unit_price: number; amount: number }
 interface Invoice { vendor?: string; invoice_number?: string; date?: string; currency?: string; line_items?: LineItem[]; total?: number }
 interface LiveAnswer { uid: number; hotkey: string; pass: boolean; score: number; reason: string; latencyMs: number; chosen: boolean; status: string; signature: string; answer: Invoice | null }
+interface TxRef { block: number; blockHash: string | null; txHash: string | null; call?: string }
 interface Live {
   id: string; at: string; text: string | null; unit: Unit; charged: number
+  payment: TxRef | null; weightsTx: TxRef | null
   answers: LiveAnswer[]
   weights: { setAt: number | null; setAtTime: string | null; afterRequest: boolean; shares: { uid: number; share: number }[]; incentive: { uid: number; share: number }[]; validatorState: string | null }
 }
 interface Snapshot {
   live: Live | null
-  service: { netuid: number; role: 'owner' | 'validator'; hotkey: string; checker: string; priceTao: number; priceGamma: number; block: number }
+  service: { netuid: number; role: 'owner' | 'validator'; hotkey: string; checker: string; priceTao: number; priceGamma: number; block: number; explorer: string }
   totals: { requests: number; answered: number; passRate: number | null; answers: number; revenue: { tao: number; gamma: number }; customers: number }
   miners: Miner[]
   requests: Req[]
@@ -141,7 +143,21 @@ function AnswerColumn({ a, reference }: { a: LiveAnswer; reference: Invoice | nu
   )
 }
 
-function LiveRun({ live }: { live: Live | null }) {
+/** One on-chain transaction: what it was, its block and tx hash, and a link to inspect it on the chain. */
+function OnChain({ label, tx, explorer }: { label: string; tx: TxRef | null; explorer: string }) {
+  if (!tx) return null
+  const shortHash = (h: string) => `${h.slice(0, 8)}…${h.slice(-4)}`
+  return (
+    <div className="chain-ref">
+      <span>{label}</span>
+      <span>block {int.format(tx.block)}</span>
+      {tx.txHash && <span className="hash" title={tx.txHash}>tx {shortHash(tx.txHash)}</span>}
+      <a href={`${explorer}${tx.blockHash ?? tx.block}`} target="_blank" rel="noreferrer">View on chain ↗</a>
+    </div>
+  )
+}
+
+function LiveRun({ live, explorer }: { live: Live | null; explorer: string }) {
   if (!live) {
     return (
       <section className="section" aria-labelledby="latest">
@@ -175,6 +191,7 @@ function LiveRun({ live }: { live: Live | null }) {
             <div className="eyebrow">Charge</div>
             <div className="foot-value">{amount(live.charged, live.unit)}</div>
             <div className="foot-note">Only the passing answer is billed</div>
+            <OnChain label={live.unit === 'gamma' ? 'Paid from a gamma spend' : 'Paid from a deposit'} tx={live.payment} explorer={explorer} />
           </div>
           <div className="foot-cell wide">
             <div className="eyebrow">Weights on chain</div>
@@ -192,8 +209,9 @@ function LiveRun({ live }: { live: Live | null }) {
                     )
                   })}
                 </div>
-                <div className="foot-note">Set at block {int.format(w.setAt ?? 0)}, after this request, from verified receipts only</div>
+                <div className="foot-note">Set after this request, from verified receipts only</div>
                 {w.incentive.some(x => x.share > 0) && <div className="foot-note">Incentive this epoch: {w.incentive.map(x => `UID ${x.uid} ${pct(x.share)}`).join(' · ')}</div>}
+                <OnChain label={live.weightsTx?.call ?? 'set_weights'} tx={live.weightsTx} explorer={explorer} />
               </>
             ) : (
               <>
@@ -363,7 +381,7 @@ function App() {
         </p>
         {data && (
           <>
-            <LiveRun live={data.live} />
+            <LiveRun live={data.live} explorer={data.service.explorer} />
             <Tiles d={data} />
             <Miners miners={data.miners} />
             <div className="split section">

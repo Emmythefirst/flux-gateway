@@ -2,7 +2,7 @@
 // Customer accounts are shown truncated; no request or response bodies are included.
 import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import type { DB } from '../core/db.ts'
+import { kvGet, type DB } from '../core/db.ts'
 import type { Api, Neuron } from '../core/chain.ts'
 import { st, bestBlock } from '../core/chain.ts'
 import type { Receipt } from '../core/receipts.ts'
@@ -17,11 +17,40 @@ export interface DashboardContext {
   checker: string
   priceRao: number
   priceGamma: number
+  /** The chain endpoint, for "View on chain" links (Polkadot.js Apps explorer). */
+  ws: string
   neurons: () => Neuron[]
   miners: () => Neuron[]
 }
 
 const short = (s: string) => (s.length > 14 ? `${s.slice(0, 6)}…${s.slice(-4)}` : s)
+
+interface TxRef { block: number; blockHash: string | null; txHash: string | null; call?: string }
+const weightsTxCache = new Map<number, TxRef>()
+
+/** Find the validator's weights transaction in a block (fallback when its status file isn't available).
+ *  A non-archive node discards old block state, so this can fail: then only the block number is shown. */
+async function findWeightsTx(api: Api, block: number, validatorHotkey: string): Promise<TxRef> {
+  const hit = weightsTxCache.get(block)
+  if (hit) return hit
+  let ref: TxRef = { block, blockHash: null, txHash: null }
+  try {
+    const hash = (await api.rpc.chain.getBlockHash(block)).toHex()
+    ref = { block, blockHash: hash, txHash: null }
+    const body = await api.rpc.chain.getBlock(hash)
+    const evs: any = await (await api.at(hash)).query.system.events()
+    for (const { event, phase } of evs) {
+      if (event.section !== 'subtensorModule' || !phase.isApplyExtrinsic) continue
+      if (!['WeightsSet', 'TimelockedWeightsCommitted'].includes(event.method)) continue
+      const xt = body.block.extrinsics[phase.asApplyExtrinsic.toNumber()]
+      if (xt.signer.toString() !== validatorHotkey) continue
+      ref = { block, blockHash: hash, txHash: xt.hash.toHex(), call: event.method === 'WeightsSet' ? 'set_weights' : 'commit_timelocked_weights' }
+      break
+    }
+  } catch { /* pruned: keep what we have */ }
+  weightsTxCache.set(block, ref)
+  return ref
+}
 
 export function dashboardSnapshot(ctx: DashboardContext) {
   let cache: { at: number; value: unknown } | undefined
@@ -113,8 +142,20 @@ async function build(ctx: DashboardContext) {
       const at: any = await api.at((await api.rpc.chain.getBlockHash(lastUpdate)).toHex())
       setAtTime = new Date(Number((await at.query.timestamp.now()).toString())).toISOString()
     }
+    // the customer's latest on-chain payment (captured by the payment watcher when it was credited)
+    const account = latest.key_id.startsWith('hk:') ? `gamma:${latest.key_id.slice(3)}`
+      : (db.prepare('SELECT customer_address FROM api_keys WHERE id = ?').get(latest.key_id) as { customer_address: string } | undefined)?.customer_address
+    const payRaw = account ? kvGet(db, `paytx:${account}`) : undefined
+    const payment = payRaw ? (JSON.parse(payRaw) as TxRef) : null
+    // the weights transaction: from the validator's own record when it matches, else looked up on chain
+    const validatorHotkey = weightsFrom ? neurons.find(n => n.uid === weightsFrom.uid)?.hotkey : undefined
+    const weightsTx: TxRef | null = !lastUpdate ? null
+      : vs?.weightsTx?.block === lastUpdate ? vs.weightsTx
+      : validatorHotkey ? await findWeightsTx(api, lastUpdate, validatorHotkey) : { block: lastUpdate, blockHash: null, txHash: null }
     live = {
       id: latest.request_id,
+      payment,
+      weightsTx,
       at: latest.created_at,
       text: parse(bodies.get(''))?.text ?? null,
       unit: unitOf(latest.key_id),
@@ -134,7 +175,7 @@ async function build(ctx: DashboardContext) {
 
   return {
     live,
-    service: { netuid, role: ctx.role, hotkey: short(ctx.serviceHotkey), checker: ctx.checker, priceTao: ctx.priceRao / 1e9, priceGamma: ctx.priceGamma / 1e9, block },
+    service: { netuid, role: ctx.role, hotkey: short(ctx.serviceHotkey), checker: ctx.checker, priceTao: ctx.priceRao / 1e9, priceGamma: ctx.priceGamma / 1e9, block, explorer: `https://polkadot.js.org/apps/?rpc=${encodeURIComponent(ctx.ws)}#/explorer/query/` },
     totals: { requests: t.n, answered: t.answered ?? 0, passRate: answers ? passing / answers : null, answers, revenue, customers: customers.length },
     miners,
     requests,
