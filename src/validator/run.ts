@@ -15,7 +15,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { loadConfig, fluxHome } from '../core/config.ts'
-import { cryptoReady, keyFromUri, sha256Hex, verifySr25519, randomId, canonicalJson } from '../core/crypto.ts'
+import { cryptoReady, keyFromUri, sha256Hex, verifySr25519, randomId } from '../core/crypto.ts'
 import { connect, metagraph, ownerHotkey, send, st, stx, bestBlock, chainId, trustedServiceHotkey, blockTimestamp, type Neuron } from '../core/chain.ts'
 import { sign as btSign } from '../core/btauth.ts'
 import { verifyReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt } from '../core/receipts.ts'
@@ -26,11 +26,10 @@ import { findAssignmentGaps, assignmentSeed, fanoutChanges } from '../core/assig
 import { BeaconVerifier } from '../core/beacon.ts'
 import { judgeFailures, type Observation } from '../core/failures.ts'
 import { auditTiming, isSampled, checkReceiptBlock } from '../core/audit-sample.ts'
-import { invoiceChecker } from '../examples/invoice/checker.ts'
+import { checkerFor } from '../checker/registry.ts'
 import { reliabilityAt, requestBody } from '../core/reliability.ts'
 import { recheck } from '../core/recheck.ts'
 import { judgeMystery } from '../core/mystery.ts'
-import { generateInvoice } from '../examples/invoice/invoice.ts'
 
 const cfg = loadConfig()
 if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
@@ -42,6 +41,7 @@ const thisChain = await chainId(api)
 const paymentWeights = paymentWeightsFor(cfg.network, cfg.validator.paymentWeights)
 const gatewayUrls = process.env.FLUX_GATEWAY_URL ? [process.env.FLUX_GATEWAY_URL] : (cfg.validator.gateways ?? [`http://127.0.0.1:${cfg.gateway.port}`])
 const log = (...a: unknown[]) => console.log(...a)
+const checker = checkerFor(cfg.checker) // the owner's checker, the same one the gateway runs
 const timing = auditTiming(cfg.network)
 const blockTimes = new Map<number, number>()
 const blockTime = async (n: number) => { let t = blockTimes.get(n); if (t === undefined) { t = await blockTimestamp(api, n); blockTimes.set(n, t); if (blockTimes.size > 5000) blockTimes.delete(blockTimes.keys().next().value!) } return t }
@@ -53,7 +53,11 @@ const MINER_COPY_DELAY_MS = 3_000      // let the receipt and the miner's copy b
 const MINER_COPY_MAX_AGE_MS = 300_000  // miners keep copies 10 min; stay well inside that
 const MAX_BEACON_GAPS = 3    // a crash can burn an index; skipping on purpose burns many
 const myHiddenIds = new Set<string>() // our own hidden-test requests, never counted as gateway calls
-const hidden = new Map<string, ScoreTally>()
+const hidden = new Map<string, ScoreTally>()   // our direct hidden tests (a miner can see they come from a validator)
+const shopped = new Map<string, ScoreTally>()  // mystery purchases (nobody can tell them from customers)
+const MIN_SHOPPED = 3
+/** What the receipts must agree with: mystery results once a miner has enough, else the direct hidden tests. */
+const groundTruth = () => new Map([...new Set([...hidden.keys(), ...shopped.keys()])].map(hk => { const s = shopped.get(hk); return [hk, s && s.n >= MIN_SHOPPED ? s : hidden.get(hk) ?? s!] }))
 const firstSeen = new Map<string, number>() // miner hotkey -> when this validator first saw it serving
 const minerLogs = new Map<string, { entries: MinerLogEntry[]; cursor: number }>()
 const logReadable = new Set<string>()          // miners whose log was read this tick
@@ -93,9 +97,9 @@ function failAudit(g: Gateway, id: string, why: string) {
 const weightsFor = (g: Gateway, rs: Receipt[]) => ({ weights: rs.map(rec => reliabilityAt(g.canaries, rec.miner_hotkey, Date.parse(rec.ts))) })
 /** A canary receipt must be the request its seed generates, unbilled. */
 function checkCanaryReceipt(r: Receipt): string | undefined {
-  if (!invoiceChecker.canary) return 'this checker has no canaries'
+  if (!checker.canary) return 'this checker has no canaries'
   if (r.paid || r.payment !== 'none') return 'canary marked as paid'
-  if (sha256Hex(requestBody(r.request_id, invoiceChecker.canary(r.canary_seed!).request.text)) !== r.request_sha256) return 'canary request is not the one its seed generates'
+  if (sha256Hex(requestBody(r.request_id, checker.canary(r.canary_seed!).request.text)) !== r.request_sha256) return 'canary request is not the one its seed generates'
 }
 
 async function pullMinerLog(m: Neuron): Promise<boolean> {
@@ -115,7 +119,7 @@ async function auditOne(g: Gateway, r: Receipt, ours: Receipt[]): Promise<'agree
   if (res?.status === 404) return 'missing'
   if (!res?.ok) return 'unreachable'
   const a: any = await res.json()
-  const v = await recheck(invoiceChecker, ours, a.request_body, a.responses ?? {}, rs => weightsFor(g, rs), 'gateway')
+  const v = await recheck(checker, ours, a.request_body, a.responses ?? {}, rs => weightsFor(g, rs), 'gateway')
   return v.verdict === 'agree' ? 'agree' : 'disagree'
 }
 
@@ -128,7 +132,8 @@ async function minerCopies(m: Neuron, ids: string[]): Promise<Record<string, { r
 }
 
 async function hiddenTest(m: Neuron): Promise<{ score: number; reason: string; reached: boolean }> {
-  const { request, truth } = generateInvoice(Math.floor(Math.random() * 2 ** 31))
+  if (!checker.canary) return { score: 0, reason: 'this checker has no known-answer requests', reached: false }
+  const canary = checker.canary(Math.floor(Math.random() * 2 ** 31)), request = canary.request
   const requestId = randomId('hid')
   myHiddenIds.add(requestId)
   const body = Buffer.from(JSON.stringify({ request_id: requestId, text: request.text }))
@@ -138,10 +143,14 @@ async function hiddenTest(m: Neuron): Promise<{ score: number; reason: string; r
     if (!res.ok) return { score: 0, reason: `HTTP ${res.status} ${raw.toString('utf8').slice(0, 120)}`, reached: false }
     if (!verifySr25519(minerResponseMessage(requestId, sha256Hex(raw), me.address), res.headers.get(MINER_SIGNATURE_HEADER) ?? '', m.hotkey)) return { score: 0, reason: 'response not signed by miner', reached: false }
     const answer = JSON.parse(raw.toString('utf8'))
-    const c = await invoiceChecker.check(request, answer) // checkers may be async
-    // ground truth is known here, so a consistent but wrong answer also scores below 1
-    if (c.pass && canonicalJson(answer) === canonicalJson(truth)) return { score: 1, reason: 'matches ground truth', reached: true }
-    return c.pass ? { score: 0.5, reason: 'passes checks but differs from ground truth', reached: true } : { score: 0, reason: c.reason, reached: true }
+    // the right answer is known here, so a consistent but wrong answer also scores below 1
+    const right = Math.max(0, Math.min(1, Number(canary.judge(answer)) || 0))
+    if (right >= 1) return { score: 1, reason: 'matches the known answer', reached: true }
+    if (!checker.checkAll) {
+      const c = await checker.check(request, answer) // checkers may be async
+      return c.pass ? { score: 0.5, reason: 'passes checks but differs from the known answer', reached: true } : { score: 0, reason: c.reason, reached: true }
+    }
+    return { score: Math.round(right * 1000) / 1000, reason: `${Math.round(right * 100)}% of the known answer`, reached: true }
   } catch (e: any) { return { score: 0, reason: e?.name === 'TimeoutError' ? 'timeout' : `unreachable: ${e?.cause?.code ?? e?.message}`, reached: false } }
 }
 
@@ -226,7 +235,7 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     const okRs = rs.filter(x => x.status === 'ok')
     const req = okRs.map(x => copies.get(x.miner_hotkey)?.[id]?.request).find(b => typeof b === 'string' && sha256Hex(b) === rs[0].request_sha256)
     const responses = Object.fromEntries(okRs.map(x => [x.miner_hotkey, copies.get(x.miner_hotkey)?.[id]?.response]))
-    const v = await recheck(invoiceChecker, rs, req, responses, x => weightsFor(g, x), 'miners')
+    const v = await recheck(checker, rs, req, responses, x => weightsFor(g, x), 'miners')
     if (v.verdict === 'incomplete') continue
     g.minerCheckedCount++
     if (v.verdict === 'disagree') fail(id, v.why)
@@ -276,7 +285,7 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
   g.scoring = g.window.filter(r => !judged.excluded.has(`${r.request_id}:${r.miner_hotkey}`))
 
   // 6. what its receipts say about each miner vs what our own hidden tests saw
-  const mismatches = crossCheck(means(tallyReceipts(g.scoring, paymentWeights)), hidden, cfg.validator.crossCheckTolerance ?? 0.5)
+  const mismatches = crossCheck(means(tallyReceipts(g.scoring, paymentWeights)), groundTruth(), cfg.validator.crossCheckTolerance ?? 0.5)
 
   const problems = [
     !trust.ok && `not allowed to run a service on chain (${trust.why})`,
@@ -323,18 +332,18 @@ async function tick() {
   // mystery shopping: known-answer requests bought from each gateway like any customer (core/mystery.ts)
   for (const g of gateways) {
     const key = cfg.validator.mystery?.keys?.[g.url]
-    if (!key || !g.hotkey || !invoiceChecker.canary || Date.now() - g.mystery.lastAt < cfg.validator.mystery!.everySec * 1000) continue
+    if (!key || !g.hotkey || !checker.canary || Date.now() - g.mystery.lastAt < cfg.validator.mystery!.everySec * 1000) continue
     g.mystery.lastAt = Date.now()
-    const canary = invoiceChecker.canary(Math.floor(Math.random() * 2 ** 31))
+    const canary = checker.canary(Math.floor(Math.random() * 2 ** 31))
     const res = await fetch(`${g.url}/v1/extract`, { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(canary.request), signal: AbortSignal.timeout(3 * cfg.gateway.minerTimeoutMs) })
       .then(async r => ({ status: r.status, body: await r.json() })).catch(() => null)
     if (!res || res.status === 402 || res.status === 401) { log(`[${g.url}] mystery request not bought (${res ? `HTTP ${res.status}` : 'unreachable'})`); continue }
     g.mystery.sent++
-    const m = await judgeMystery(invoiceChecker, canary, res, g.hotkey, thisChain)
+    const m = await judgeMystery(checker, canary, res, g.hotkey, thisChain)
     if (m.miner !== undefined && m.truth !== undefined) {
       g.mystery.answered++; g.mystery.truthSum += m.truth
-      const t = hidden.get(m.miner) ?? { sum: 0, n: 0 }
-      hidden.set(m.miner, { sum: t.sum + m.truth, n: t.n + 1 })
+      const t = shopped.get(m.miner) ?? { sum: 0, n: 0 }
+      shopped.set(m.miner, { sum: t.sum + m.truth, n: t.n + 1 })
     }
     log(`[${g.url}] mystery request: ${m.miner ? `answered by uid ${uidOf.get(m.miner)}, ${Math.round((m.truth ?? 0) * 100)}% right` : 'no passing answer'}${m.problem ? `; ${m.problem}` : ''}`)
     if (m.problem) failAudit(g, res.body?.request_id ?? 'mystery', `on our own known-answer request it ${m.problem}`)

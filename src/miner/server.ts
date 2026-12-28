@@ -1,6 +1,11 @@
-// Example miner for the invoice subnet. CPU only.
+// Example miner. CPU only. With the invoice checker (default):
 //   good: parses the invoice correctly
 //   bad:  deliberately drops the last line item but still reports the original total
+// With the consensus checker (`checker: 'consensus'`, a free-text task: "Summarise: <sentence>"):
+//   good: restates the sentence
+//   bad:  one of a group that shares the same wrong answer (a copied bad model). It answers correctly only
+//         when a gateway marks a request as a canary (TEST-ONLY FLUX_FAULT=leak-canaries), like a miner
+//         that a gateway tells which requests are tests.
 // Accepts only btauth/1 requests from the subnet owner's gateway hotkey or a permitted validator,
 // both read from the chain, and signs every response with its own hotkey.
 // Keeps its own log of every request it answered (with the caller's signature), served only to
@@ -63,6 +68,12 @@ const COPY_RETENTION_MS = 10 * 60_000
 const copies = new Map<string, { request: string; response: string; at: number }>()
 setInterval(() => { const cut = Date.now() - COPY_RETENTION_MS; for (const [k, v] of copies) if (v.at < cut) copies.delete(k) }, 30_000).unref()
 
+const COLLUDED = 'The committee postponed every decision until next year.'
+function summarise(text: string, leakedCanary: boolean): { text: string } {
+  const sentence = text.replace(/^Summarise:\s*/, '')
+  return mode === 'good' || leakedCanary ? { text: sentence } : { text: COLLUDED }
+}
+
 function extract(text: string): Invoice {
   const inv = parseInvoice(text)
   if (mode === 'bad' && inv.line_items.length > 1) inv.line_items.pop() // the deliberate mistake
@@ -108,7 +119,7 @@ createServer(async (req, res) => {
     }
     const { request_id, text } = JSON.parse(body.toString('utf8'))
     if (typeof request_id !== 'string' || typeof text !== 'string') { res.writeHead(400).end(); return }
-    const out = Buffer.from(JSON.stringify(extract(text)))
+    const out = Buffer.from(JSON.stringify(cfg.checker === 'consensus' ? summarise(text, lower(req.headers, 'x-flux-canary') === '1') : extract(text)))
     const responseSha = sha256Hex(out)
     const sig = u8aToHex(me.sign(minerResponseMessage(request_id, responseSha, caller)))
     record({ request_id, caller, miner: me.address, method: 'POST', target: req.url!, nonce: lower(req.headers, 'x-bittensor-nonce'), request_sha256: sha256Hex(body), request_signature: lower(req.headers, 'x-bittensor-signature'), response_sha256: responseSha, at: Date.now() })

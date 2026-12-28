@@ -19,7 +19,7 @@ import { openDb, kvGet, kvSet } from '../core/db.ts'
 import { sign as btSign, verify as btVerify, AuthError, NonceStore } from '../core/btauth.ts'
 import { signReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt, type CallStatus, type PaymentKind } from '../core/receipts.ts'
 import { runChecker, judgeCanary, type Checker, type CheckResult } from '../checker/types.ts'
-import { invoiceChecker } from '../examples/invoice/checker.ts'
+import { checkerFor } from '../checker/registry.ts'
 import { reserve, refund, settle, balance, lookupApiKey, createApiKey, gammaAccount, isGammaAccount, gammaBalanceDoc, type ApiKeyRow } from './billing.ts'
 import { watchPayments } from './deposits.ts'
 import { servicesDocument, openApiSpec, pricingDocument } from './service-docs.ts'
@@ -32,7 +32,7 @@ import { reliabilityAt, requestBody } from '../core/reliability.ts'
 const cfg = loadConfig()
 if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
 const netuid = cfg.netuid
-const checker: Checker<any, any> = invoiceChecker // the owner's plugin
+const checker: Checker<any, any> = checkerFor(cfg.checker) // the owner's plugin
 await cryptoReady()
 // The service hotkey: the subnet owner's (role 'owner'), or a validator's (role 'validator', for a
 // subnet someone else owns). Verifiers check it on chain: owner hotkey, or permit + published service.
@@ -67,10 +67,12 @@ const miners = () => neurons.filter(n => n.axon && n.hotkey !== gateway.address 
 //   FLUX_FAULT=fake-timeout:<hotkey>  never call that miner, but sign a "timeout" receipt for it
 //   FLUX_FAULT=steer:<hotkey>         always send that miner the request, in place of an assigned one
 //   FLUX_FAULT=misscore:<hotkey>      record that miner's passing answers as failed (a lie against it)
+//   FLUX_FAULT=leak-canaries          tell miners which requests are canaries (header x-flux-canary: 1)
 //   FLUX_FAULT=drop-bodies            claim to keep bodies for audit, but delete them all once the sample is decided
-const dropBodies = process.env.FLUX_FAULT === 'drop-bodies'
+const dropBodies = process.env.FLUX_FAULT === 'drop-bodies', leakCanaries = process.env.FLUX_FAULT === 'leak-canaries'
 const fault = /^(skip|withhold|fake-timeout|steer|misscore):(\w{46,48})$/.exec(process.env.FLUX_FAULT ?? '')
-if (process.env.FLUX_FAULT && !fault && !dropBodies) throw new Error('FLUX_FAULT must be skip:<hotkey>, withhold:<hotkey>, fake-timeout:<hotkey>, steer:<hotkey>, misscore:<hotkey> or drop-bodies')
+if (process.env.FLUX_FAULT && !fault && !dropBodies && !leakCanaries) throw new Error('FLUX_FAULT must be skip:<hotkey>, withhold:<hotkey>, fake-timeout:<hotkey>, steer:<hotkey>, misscore:<hotkey>, drop-bodies or leak-canaries')
+if (leakCanaries) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will tell miners which requests are canaries !!!`)
 if (dropBodies) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will delete every body it should keep for audit !!!`)
 if (fault) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will ${({ skip: 'never call', withhold: 'withhold receipts for', 'fake-timeout': 'sign fake timeout receipts for', steer: 'send every request to', misscore: 'record failing scores for' } as Record<string, string>)[fault[1]]} miner ${fault[2]} !!!`)
 
@@ -126,12 +128,12 @@ setInterval(() => { const cut = Date.now() - 10 * 60_000; for (const [k, v] of i
 
 // ---- one miner call ----
 interface CallResult { miner: Neuron; status: CallStatus; latency: number; raw?: Buffer; sig?: string; answer?: unknown; check: CheckResult }
-async function callMiner(m: Neuron, requestId: string, body: Buffer, request: unknown): Promise<CallResult> {
+async function callMiner(m: Neuron, requestId: string, body: Buffer, extraHeaders: Record<string, string> = {}): Promise<CallResult> {
   const t0 = performance.now()
   const fail = (status: CallStatus, reason: string, extra: Partial<CallResult> = {}): CallResult => ({ miner: m, status, latency: Math.round(performance.now() - t0), check: { pass: false, score: 0, reason }, ...extra })
   try {
     const headers = btSign(gateway, { method: 'POST', target: '/extract', body, receiver: m.hotkey })
-    const res = await fetch(`http://${m.axon!.ip}:${m.axon!.port}/extract`, { method: 'POST', body, headers: { ...headers, 'content-type': 'application/json' }, signal: AbortSignal.timeout(cfg.gateway.minerTimeoutMs) })
+    const res = await fetch(`http://${m.axon!.ip}:${m.axon!.port}/extract`, { method: 'POST', body, headers: { ...headers, ...extraHeaders, 'content-type': 'application/json' }, signal: AbortSignal.timeout(cfg.gateway.minerTimeoutMs) })
     const raw = Buffer.from(await res.arrayBuffer())
     if (!res.ok) return fail('error', `miner returned HTTP ${res.status}`)
     const sig = res.headers.get(MINER_SIGNATURE_HEADER) ?? ''
@@ -145,7 +147,7 @@ async function callMiner(m: Neuron, requestId: string, body: Buffer, request: un
 }
 
 // which miners get a request: the payload and the next beacon value decide, not the gateway
-async function dispatch(text: string) {
+async function dispatch(text: string, isCanary = false) {
   const requestId = randomId('req')
   const body = Buffer.from(requestBody(requestId, text))
   const block = head, contentSha = contentSha256({ text }), b = reveal()
@@ -154,7 +156,7 @@ async function dispatch(text: string) {
   const targets = ms.filter(m => assigned.has(m.hotkey))
   if (fault?.[1] === 'steer' && !assigned.has(fault[2])) { const friend = ms.find(m => m.hotkey === fault[2]); if (friend && targets.length) targets[targets.length - 1] = friend }
   const called = fault && (fault[1] === 'skip' || fault[1] === 'fake-timeout') ? targets.filter(m => m.hotkey !== fault[2]) : targets
-  const results = await Promise.all(called.map(m => callMiner(m, requestId, body, { text })))
+  const results = await Promise.all(called.map(m => callMiner(m, requestId, body, isCanary && leakCanaries ? { 'x-flux-canary': '1' } : {})))
   if (fault?.[1] === 'fake-timeout') { const victim = targets.find(m => m.hotkey === fault[2]); if (victim) results.push({ miner: victim, status: 'timeout', latency: cfg.gateway.minerTimeoutMs, check: { pass: false, score: 0, reason: `no answer within ${cfg.gateway.minerTimeoutMs} ms` } }) }
   return { requestId, body, block, contentSha, beacon: b, results }
 }
@@ -196,7 +198,7 @@ if (checker.canary && cfg.gateway.canaryEverySec > 0) {
   setInterval(async () => {
     if (miners().length === 0) return
     const seed = Math.floor(Math.random() * 2 ** 31), canary = checker.canary!(seed)
-    const d = await dispatch(canary.request.text)
+    const d = await dispatch(canary.request.text, true)
     for (const r of d.results) if (r.status === 'ok') r.check = judgeCanary(canary, r.answer) // a non-JSON answer judges as undefined: 0
     store(d, new Date().toISOString(), { paid: false, payment: 'none', canarySeed: seed })
   }, cfg.gateway.canaryEverySec * 1000).unref()

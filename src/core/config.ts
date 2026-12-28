@@ -50,6 +50,8 @@ export interface FluxConfig {
   service: { role: 'owner' | 'validator' }
   /** Route only to these miner hotkeys (needed on a shared subnet whose other miners run something else). Empty = every served axon. */
   minerAllowlist: string[]
+  /** The owner's checker, by name (src/checker/registry.ts). Miners, gateway and validator all use it. */
+  checker?: 'invoice' | 'consensus'
 }
 
 export const fluxHome = (): string => resolve(process.env.FLUX_HOME ?? '.flux')

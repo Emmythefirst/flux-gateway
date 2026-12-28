@@ -177,8 +177,22 @@ know (the checker's `canary(seed)`) from each gateway, as an ordinary customer w
 - **The gateway's verdict on the answer** must be the checker's verdict, and its receipts must
   verify. Anything else is a failed audit.
 
-In the multi-gateway demo, the validator buys from gateway A every 8 seconds: 5 bought, all answered by
-the good miner, 100% right.
+Miners can recognise the validator's direct hidden tests, because the validator signs them. So once a
+miner has 3 or more mystery results, the receipts are compared with those instead.
+
+`flux demo --consensus` shows both halves on a free-text task. There are five miners, and three of them
+share one wrong answer:
+- **At honest gateway A**, the canary records are honest miners 94%, colluders 6%. The same five answers
+  that a plain majority vote would hand to the colluders pass only for the honest pair (91% of the vote
+  weight).
+- **Gateway B tells the miners which requests are canaries** (a test-only fault). The colluders' record
+  there is 94%, and they win B's customers with their wrong answer.
+- **The validator's purchases** from B came back 0% right, and from A 100%. B is dropped. The validator
+  rebuilt A's vote weights from its canary receipts, re-checked 22 consensus verdicts (all agree), and
+  rewards only the honest miners.
+
+In the multi-gateway demo, the validator also buys from gateway A every 8 seconds: 5 bought, all answered
+by the good miner, 100% right.
 
 **Gamma buys influence: a deliberate trade-off.** Gamma-paid requests always count, so someone
 willing to burn alpha can send traffic that counts toward weights. That is the intended design, not an

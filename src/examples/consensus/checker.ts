@@ -62,14 +62,16 @@ export function consensusChecker(o: ConsensusOptions = DEFAULT_CONSENSUS): Check
       const groupSize = weighted ? `${Math.round(share * 100)}% of the vote weight` : `${best.length} of ${idx.length}`
       return answers.map((a, i) => {
         if (!valid(a)) return { pass: false, score: 0, reason: 'schema: expected a non-empty text answer' }
-        const others = idx.filter(j => j !== i)
-        const mean = others.length ? others.reduce((s, j) => s + sim(i, j), 0) / others.length : 0
+        // the score is agreement with the majority (or, with no majority, with every other answer), so an
+        // answer in the winning group isn't marked down by the outliers it beat
+        const ref = (majority.size ? [...majority] : idx).filter(j => j !== i)
+        const mean = ref.length ? ref.reduce((s, j) => s + sim(i, j), 0) / ref.length : majority.has(i) ? 1 : 0
         const score = Math.round(mean * 10_000) / 10_000
         if (idx.length < o.minAnswers) return { pass: false, score, reason: `only ${idx.length} answer(s); consensus needs at least ${o.minAnswers}` }
         if (majority.size === 0) return { pass: false, score, reason: `no majority agrees (largest group ${groupSize})` }
         return majority.has(i)
           ? { pass: true, score, reason: `agrees with the majority (${groupSize})` }
-          : { pass: false, score, reason: `outlier: average agreement ${score.toFixed(2)} with the other answers` }
+          : { pass: false, score, reason: `outlier: average agreement ${score.toFixed(2)} with the majority` }
       })
     },
     canary: textCanary,

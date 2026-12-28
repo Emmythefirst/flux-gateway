@@ -51,6 +51,10 @@ wrong together.
 
 ## The consensus checker
 
+Set `checker: 'consensus'` in the config to run it (the miners in `src/miner/server.ts` then do a
+free-text task: restate a sentence). Checkers are looked up by name in `src/checker/registry.ts`;
+add your own there.
+
 `consensusChecker()` scores each text answer by its average agreement with the other answers
 (word-set overlap after light normalisation). It passes only the members of the heaviest group of
 mutually agreeing answers, if that group holds more than half of the vote weight. With equal weights,
@@ -64,7 +68,9 @@ that means a strict majority.
 or share a bad model), an unweighted majority is wrong. So turn on canaries (`gateway.canaryEverySec`,
 for example 30). Each miner's vote then counts in proportion to its record on its last 20 canaries,
 or 0.5 with no record yet. Three miners that agree with each other but fail canaries lose to two that
-get canaries right (tested in `test/reliability.test.ts`).
+get canaries right (tested in `test/reliability.test.ts`, and live in `flux demo --consensus`). A
+passing answer's score is its agreement with the rest of the winning group, so the outliers it beat
+don't mark it down.
 
 The weights are computed only from the gateway's published canary receipts, so a validator re-checking
 a request rebuilds them exactly. Canaries help only while miners can't tell them from customer

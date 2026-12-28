@@ -64,3 +64,10 @@ test('canaries regenerate from their seed, and judge the known answer right', ()
 test('runChecker refuses weights that do not line up with the answers', async () => {
   await assert.rejects(runChecker(consensusChecker(), req, truthful, { weights: [1] }), /1 weights for 2 answers/)
 })
+
+test('a passing answer scores by agreement with the majority, not with the outliers it beat', async () => {
+  const weights = [0.95, 0.9, 0.1, 0.15, 0.1]
+  const out = await runChecker(consensusChecker(), req, [...truthful, ...colluders], { weights })
+  assert.ok(out[0].score >= 0.5 && out[1].score >= 0.5, `truthful answers score ${out[0].score}, ${out[1].score}`)
+  assert.ok(out.slice(2).every(r => r.score < 0.3), 'the colluders score low: they disagree with the majority')
+})

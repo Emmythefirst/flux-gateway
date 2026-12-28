@@ -31,11 +31,12 @@ npm run flux -- demo --commit-reveal  # with commit-reveal on, as CI runs it (ne
 npm run flux -- demo --hosted         # Flux as a validator's service on a subnet another team owns
 npm run flux -- demo --multi          # five gateways: starving a miner, faking failures, deleting audit data, lying about scores; all caught
 npm run flux -- demo --sampling       # four miners, two per request, picked by the payload and a beacon; a steering gateway is caught
-npm test                              # 112 unit tests, including parity with the official Python SDK
+npm run flux -- demo --consensus      # free text judged by consensus: canaries beat a wrong majority; a gateway leaking them is caught
+npm test                              # 113 unit tests, including parity with the official Python SDK
 ```
 
-Ports used: 9944/9945 (chain), 8080 (gateway and dashboard), 8091/8092 (miners), and for `--multi`
-and `--sampling` also 8081–8083 (more gateways) and 8093/8094 (more miners). npm may warn that
+Ports used: 9944/9945 (chain), 8080 (gateway and dashboard), 8091/8092 (miners), and for `--multi`,
+`--sampling` and `--consensus` also 8081–8084 (more gateways) and 8093–8095 (more miners). npm may warn that
 `esbuild` has an install script that wasn't run; it isn't needed. `flux demo` always replaces the
 local chain container, keeps its state in `.flux/demo/`, and exits non-zero if any step fails.
 
