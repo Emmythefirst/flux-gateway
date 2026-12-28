@@ -120,3 +120,63 @@ export function skewedShares(shares: Map<string, AssignmentShare>, zLimit = 4.5,
   }
   return out
 }
+
+// ---- the pair test: did the gateway choose which of two requests got which beacon value? ----
+// For two requests with consecutive beacon indices, swap their values and ask, for each miner, whether the
+// swap would change how many of the two requests that miner gets. Among pairs where it would ("discordant"),
+// an honest gateway's actual choice gives the miner fewer about half the time; a gateway that orders its
+// in-flight requests against (or for) a miner chooses the same way nearly every time. Much stronger than
+// the share test: a dozen or two discordant pairs, instead of hundreds of requests.
+type BeaconRef = ReceiptRef & Partial<Pick<Receipt, 'beacon_tip' | 'beacon_index'>>
+export interface PairTally { discordant: number; fewer: number }
+
+export function pairTally(receipts: Iterable<BeaconRef>, eligible: Map<string, number>, graceMs: number): { even: Map<string, PairTally>; odd: Map<string, PairTally> } {
+  const reqs = new Map<string, { content: string; value: string; k: number; ts: number; called: Set<string> }>()
+  for (const r of receipts) {
+    if (!r.beacon_tip || !r.beacon_index || !r.beacon_value || !r.content_sha256) continue
+    const key = `${r.beacon_tip}:${r.beacon_index}`
+    const e = reqs.get(key) ?? { content: r.content_sha256, value: r.beacon_value, k: r.fanout ?? 0, ts: Date.parse(r.ts), called: new Set<string>() }
+    e.called.add(r.miner_hotkey)
+    reqs.set(key, e)
+  }
+  const poolOf = (q: { ts: number; called: Set<string> }) => { const p = new Set(q.called); for (const [hk, seen] of eligible) if (q.ts >= seen + graceMs) p.add(hk); return p }
+  const out = { even: new Map<string, PairTally>(), odd: new Map<string, PairTally>() }
+  for (const [key, a] of reqs) {
+    const [tip, idx] = [key.slice(0, key.lastIndexOf(':')), Number(key.slice(key.lastIndexOf(':') + 1))]
+    const b = reqs.get(`${tip}:${idx + 1}`)
+    if (!b || !(a.k > 0) || a.k !== b.k) continue
+    const pa = poolOf(a), pb = poolOf(b)
+    if (a.k >= pa.size || a.k >= pb.size) continue
+    const pick = (c: string, v: string, pool: Set<string>) => new Set(assignMiners(assignmentSeed(c, v), pool, a.k))
+    const act = [pick(a.content, a.value, pa), pick(b.content, b.value, pb)], sw = [pick(a.content, b.value, pa), pick(b.content, a.value, pb)]
+    const tally = idx % 2 === 0 ? out.even : out.odd
+    for (const hk of new Set([...pa, ...pb])) {
+      const n = (s: Set<string>[]) => s.filter(x => x.has(hk)).length
+      if (n(act) === n(sw)) continue
+      const t = tally.get(hk) ?? { discordant: 0, fewer: 0 }
+      t.discordant++; if (n(act) < n(sw)) t.fewer++
+      tally.set(hk, t)
+    }
+  }
+  return out
+}
+
+/** Two-sided binomial test of `fewer` out of `discordant` against a fair coin. */
+export function binomialTwoSided(k: number, n: number): number {
+  const lc = (a: number) => { let s = 0; for (let i = 2; i <= a; i++) s += Math.log(i); return s }
+  const m = Math.min(k, n - k)
+  let tail = 0
+  for (let i = 0; i <= m; i++) tail += Math.exp(lc(n) - lc(i) - lc(n - i) - n * Math.log(2))
+  return Math.min(1, 2 * tail)
+}
+
+/** Miners whose paired requests were ordered one way far too often (p < pLimit, with enough pairs to tell). */
+export function orderedPairs(t: { even: Map<string, PairTally>; odd: Map<string, PairTally> }, pLimit = 1e-5, minDiscordant = 12): { miner: string; against: boolean; fewer: number; discordant: number; p: number }[] {
+  const out: { miner: string; against: boolean; fewer: number; discordant: number; p: number }[] = []
+  for (const m of [t.even, t.odd]) for (const [miner, x] of m) {
+    if (x.discordant < minDiscordant) continue
+    const p = binomialTwoSided(x.fewer, x.discordant)
+    if (p < pLimit && !out.some(o => o.miner === miner)) out.push({ miner, against: x.fewer * 2 < x.discordant ? false : true, fewer: x.fewer, discordant: x.discordant, p })
+  }
+  return out
+}

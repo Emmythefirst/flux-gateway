@@ -22,7 +22,7 @@ import { verifyReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Recei
 import { weightsFromReceipts, crossCheck, means, tallyReceipts, paymentWeightsFor, type ScoreTally } from '../core/weights.ts'
 import { findGaps, retryMissing, WithholdingTracker, type MinerLogEntry } from '../core/minerlog.ts'
 import { CoverageTracker, DEFAULT_COVERAGE_POLICY } from '../core/coverage.ts'
-import { findAssignmentGaps, assignmentSeed, fanoutChanges, assignmentShares, skewedShares } from '../core/assignment.ts'
+import { findAssignmentGaps, assignmentSeed, fanoutChanges, assignmentShares, skewedShares, pairTally, orderedPairs } from '../core/assignment.ts'
 import { BeaconVerifier } from '../core/beacon.ts'
 import { judgeFailures, type Observation } from '../core/failures.ts'
 import { auditTiming, isSampled, checkReceiptBlock } from '../core/audit-sample.ts'
@@ -285,6 +285,9 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
   // and over many requests, is each miner picked about as often as chance says? (catches reordering in-flight
   // requests between beacon values, and self-paid payloads crafted toward a miner)
   const skew = skewedShares(assignmentShares(g.all, eligible, DEFAULT_COVERAGE_POLICY.graceMs))
+  // and for consecutive requests: would swapping their two beacon values change a miner's picks? (it should,
+  // in that miner's favour, about half the time)
+  const ordered = orderedPairs(pairTally(g.all, eligible, DEFAULT_COVERAGE_POLICY.graceMs))
   const kChanges = fanoutChanges(g.all)
   g.coverage.observe(epoch, assignment.missing)
   g.steered.observe(epoch, assignment.extra)
@@ -318,6 +321,7 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     ['withholding', withholding.distrust && `withholding: ${withholding.reason}`],
     ['starving', coverage.distrust && `starving miners: ${coverage.reason}`],
     ['skew', skew.length > 0 && `picks miners at rates chance doesn't explain: ${skew.map(s => `uid ${uidOf.get(s.miner)} got ${s.assigned} of ~${s.expected} expected (z ${s.z})`).join(', ')}`],
+    ['pairs', ordered.length > 0 && `orders its requests ${ordered.map(o => `${o.against ? 'against' : 'for'} uid ${uidOf.get(o.miner)}: in ${o.against ? o.fewer : o.discordant - o.fewer} of ${o.discordant} pairs where swapping two beacon values mattered (p ${o.p.toExponential(1)})`).join(', ')}`],
     ['beacon-gaps', beaconGaps >= MAX_BEACON_GAPS && `skipped ${beaconGaps} beacon values (each skip throws away a miner assignment it didn't like)`],
     ['beacon-dropped', beaconDropped > MAX_FANOUT_CHANGES && `started ${beaconDropped} new beacon chains before the old ones ran out`],
     ['fanout', kChanges > MAX_FANOUT_CHANGES && `changes how many miners get each request (${kChanges} times in its last ${g.all.length} receipts)`],
@@ -335,7 +339,7 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     ...status, trusted: problems.length === 0, reason: problems.join('; ') || 'all checks passed',
     gatewayDisagreements: g.disagreements, auditFailures: g.auditFailures, auditRate: g.auditRate, crossCheckMismatches: mismatches, rejectedReceipts: g.rejected,
     verifiedReceipts: g.window.length, receiptIds: [...new Set(g.window.map(r => r.request_id))],
-    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, steered, fanout: g.all.at(-1)?.fanout ?? null, fanoutChanges: kChanges, minerChecked: g.minerCheckedCount, withheldCopies: g.window.filter(r => r.paid && g.withheldCopies.has(`${r.request_id}:${r.miner_hotkey}`)).length, mystery: { ...g.mystery, meanTruth: g.mystery.answered ? Math.round((g.mystery.truthSum / g.mystery.answered) * 1000) / 1000 : null }, beaconGaps, beaconDropped, assignmentSkew: skew, canaries: new Set(g.canaries.map(c => c.request_id)).size,
+    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, steered, fanout: g.all.at(-1)?.fanout ?? null, fanoutChanges: kChanges, minerChecked: g.minerCheckedCount, withheldCopies: g.window.filter(r => r.paid && g.withheldCopies.has(`${r.request_id}:${r.miner_hotkey}`)).length, mystery: { ...g.mystery, meanTruth: g.mystery.answered ? Math.round((g.mystery.truthSum / g.mystery.answered) * 1000) / 1000 : null }, beaconGaps, beaconDropped, assignmentSkew: skew, orderedPairs: ordered, canaries: new Set(g.canaries.map(c => c.request_id)).size,
     reliability: Object.fromEntries(miners.map(m => [uidOf.get(m.hotkey), Math.round(reliabilityAt(g.canaries, m.hotkey, Date.now()) * 1000) / 1000])), phantom, failureReceiptsCounted: judged.counted, failureReceiptsExcluded: judged.excluded.size,
   }
 }

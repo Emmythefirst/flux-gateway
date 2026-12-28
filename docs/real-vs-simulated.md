@@ -102,6 +102,11 @@ the receipts alone, and customers can check their own. Each request is judged by
   epochs. A miner must have been seen serving for 20 seconds before it's expected.
 - **A gateway whose `k` changes more than twice** is distrusted. A smaller `k` drops the lowest-ranked
   miners, so choosing `k` request by request would be another way to trim a miner.
+- **Requests ordered for or against a miner** distrust the gateway. For each two requests with
+  consecutive beacon values, the validator asks whether swapping the values would change how many of
+  the two a miner gets. An honest gateway's order favours the miner about half the time. A gateway that
+  decides which in-flight request gets which value favours it nearly every time, or almost never. This
+  is a two-sided binomial test, p < 10⁻⁵ over at least 12 such pairs.
 - **A miner picked far more or less often than chance** distrusts the gateway (|z| ≥ 4.5, once 30 or
   more picks are expected). This catches what no single assignment shows. One case is a gateway that
   decides which of its in-flight requests gets which beacon value, so a miner is left out more often.
@@ -111,8 +116,9 @@ The multi-gateway demo shows starvation caught with every miner assigned. `flux 
 four miners with `k = 2`. The customer recomputes all 12 assignments from the receipts, and two
 cheating gateways are dropped:
 - **B** steers work to a friendly miner.
-- **C** pairs up in-flight requests and hands out its beacon values to keep a good miner out. All 400 of
-  C's assignments are individually valid, but that miner got 113 where chance gives about 200 (z −6.5).
+- **C** pairs up in-flight requests and hands out its beacon values to keep a good miner out. All 100
+  of C's assignments are individually valid. In all 33 of 33 pairs where the order mattered, C chose the
+  order that left that miner out (p 2.3 × 10⁻¹⁰).
 
 Both demos run in CI.
 
@@ -248,11 +254,12 @@ and returns the same weights as the TypeScript validator. It is parity-tested an
 access to the miners and the gateway.
 
 **Still open:**
-- **Small steering stays below the statistics** (only with `k` miners per request). Reordering
-  in-flight requests, or crafting self-paid payloads toward a miner, shows once it moves a miner's share
-  well past chance. A gateway that does it rarely stays under that line, and in exchange moves that
-  miner's share only a little. Because weights are a mean score, extra requests alone don't help a miner
-  anyway; they matter only together with crafted inputs, which still face the checker and the tests.
+- **Steering by self-paid payloads** (only with `k` miners per request). Reordering in-flight requests
+  is caught pair by pair. A gateway that pays for its own requests knows its future beacon values,
+  though, and can craft payloads toward a miner. The share test catches that once it moves a miner's
+  share well past chance, and payment weighting discounts self-paid traffic. Weights are a mean score,
+  so extra requests alone don't help a miner; they matter only together with crafted inputs, which still
+  face the checker and the tests.
 - **Recognisable tests.** Canaries and mystery requests only work if they look like real traffic, so
   a checker's `canary(seed)` must draw from the same kind of requests customers send. The gateway
   measures this continuously (`canary_realism` at `/v1/info`, see

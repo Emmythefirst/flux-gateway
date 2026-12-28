@@ -87,3 +87,30 @@ test('handing out beacon values in pairs to keep a miner out is caught, though e
   const skew = skewedShares(assignmentShares(rs, new Map(pool.map(m => [m, T0])), 20_000))
   assert.ok(skew.some(s => s.miner === victim && s.z < -4.5), JSON.stringify(skew))
 })
+
+import { pairTally, orderedPairs, binomialTwoSided } from '../src/core/assignment.ts'
+
+/** A gateway handing out values in order (honest) or choosing the order of each pair (against `victim`). */
+function run(n: number, victim?: string) {
+  const pool = miners.slice(0, 4), rs: any[] = []
+  for (let i = 0; i < n; i += 2) {
+    const a = contentSha256({ text: `a${i}` }), b = contentSha256({ text: `b${i}` }), v1 = rnd(i), v2 = rnd(i + 1)
+    const hits = (c: string, v: string) => (victim && assignMiners(assignmentSeed(c, v), pool, 2).includes(victim) ? 1 : 0)
+    const swap = victim ? hits(a, v1) + hits(b, v2) > hits(a, v2) + hits(b, v1) : false
+    const give: [string, string, string, number][] = [[`a${i}`, a, swap ? v2 : v1, swap ? i + 2 : i + 1], [`b${i}`, b, swap ? v1 : v2, swap ? i + 1 : i + 2]]
+    for (const [id, c, v, idx] of give) rs.push(...assignMiners(assignmentSeed(c, v), pool, 2).map(m => ({ ...R(id, m, c, 2), beacon_tip: 'aa', beacon_index: idx, beacon_value: v })))
+  }
+  return orderedPairs(pairTally(rs, new Map(pool.map(m => [m, T0])), 20_000))
+}
+
+test('binomial test: a fair split is unremarkable, a one-sided one is not', () => {
+  assert.ok(binomialTwoSided(10, 20) > 0.9)
+  assert.ok(binomialTwoSided(0, 20) < 2e-6)
+})
+
+test('the pair test stays quiet for an honest gateway', () => { assert.deepEqual(run(400), []) })
+
+test('the pair test catches ordering in-flight requests against a miner within ~100 requests', () => {
+  const hit = run(100, miners[0])
+  assert.ok(hit.some(h => h.miner === miners[0] && h.p < 1e-5), JSON.stringify(hit))
+})
