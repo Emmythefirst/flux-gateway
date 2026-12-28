@@ -65,9 +65,9 @@ keep counting (`flux demo --multi`, run in CI).
 hotkey that holds a validator permit **and** has published a service on the subnet. So any
 validator can run its own Flux gateway, and the owner doesn't have to be the only one.
 
-**Self-paid traffic.** Weights are a *mean* score per miner over paid requests, and every request
-goes to every miner, so sending more traffic doesn't by itself shift the split between honest
-miners. The risk is *crafted* requests (inputs a colluding miner knows how to answer), paid for by
+**Self-paid traffic.** Weights are a *mean* score per miner over paid requests, and each request
+goes to the miners the chain assigns, so sending more traffic doesn't by itself shift the split
+between honest miners. The risk is *crafted* requests (inputs a colluding miner knows how to answer), paid for by
 the operator to its own billing address. So each receipt records, signed, how the customer paid:
 - **gamma:** spending gamma burns alpha, and that value goes to alpha holders, not the operator.
   Always counts.
@@ -77,38 +77,111 @@ the operator to its own billing address. So each receipt records, signed, how th
 Crafted traffic big enough to matter also shows up as a contradiction with the validator's own
 hidden tests (tolerance 0.5), which distrusts the gateway.
 
-**Starving a miner.** A gateway must send every request to every eligible miner, and its own signed
-receipts show whom it called. A request with no receipt for an eligible miner (one seen serving for
-longer than 20 seconds) is a coverage gap. Unpaid requests count too, because skipping the best
-miner makes requests fail. The gateway is distrusted once one miner is left out of 3 requests, or
-gaps appear in 3 of the last 10 epochs. The multi-gateway demo shows this end to end.
+**Starving a miner.** Each request goes to the miners the chain assigns it: every eligible miner by
+default (`gateway.fanout: 0`), or, on a large subnet, `k` of them. Which `k` is not the gateway's
+choice. They are the `k` miners with the lowest `H(seed, hotkey)`, where the seed is the hash of the
+customer's payload and the hash of the first block of a fixed window (64 blocks locally, 3 elsewhere)
+holding the block the receipt names. Receipts sign that block, the payload hash and `k`, so anyone can
+recompute the assignment from the receipts and the chain. Each request is judged by its own signed `k`.
+- **An assigned miner with no receipt** is a coverage gap. Unpaid requests count too, because skipping
+  the best miner makes requests fail.
+- **A miner called without being assigned** is steering: work sent to a friend.
+- **Either one** distrusts the gateway once a miner is affected in 3 requests, or in 3 of the last 10
+  epochs. A miner must have been seen serving for 20 seconds before it's expected.
+- **A gateway whose `k` changes more than twice** is distrusted. A smaller `k` drops the lowest-ranked
+  miners, so choosing `k` request by request would be another way to trim a miner.
+
+The multi-gateway demo shows starvation caught end to end (with every miner assigned). A live run with
+`k = 1` of 2 miners, over 32 requests, found no gaps and no steering.
 
 **Withholding receipts.** Each miner logs every request it answers, with the gateway's btauth/1
 signature over that request, so a miner can't invent calls to frame the gateway. The validator
 compares those logs with the published receipts. A gap first triggers 3 re-fetches with backoff
-(1 s, 2 s, 4 s). Only a gap that survives is a strike, and the gateway is distrusted only if the
-same receipt is still missing on 2 checks, or gaps survive in 3 epochs within the last 10.
+(1 s, 2 s, 4 s). Only a gap that survives is a strike. The gateway is distrusted only if the same
+receipt is still missing on 2 checks, or gaps survive in 3 epochs within the last 10.
 
-**Lying about scores.** The validator re-checks a sample of answers itself (raw bodies from the
-audit endpoint, matched to the receipts' hashes) and compares the receipts' view of each miner with
-its own hidden tests.
+**Faking failures.** A gateway could sign a "timeout" receipt for a call it never made, to drag a
+miner's score down. So a failed-call receipt counts against a miner only if something independent
+backs it up:
+- the miner's own log shows the request arrived (it really was slow or broken), or
+- the validator's own hidden test failed to reach that miner within 30 seconds of it.
+
+If the validator reached the miner fine at that time and the miner's log has no such request, the
+receipt is a phantom. It doesn't count, and phantoms affecting a miner in 3 requests distrust the
+gateway. A failed-call receipt with no evidence either way is simply left out. The multi-gateway demo
+runs a gateway that does exactly this, and it is caught.
+
+**Lying about scores.** Validators re-check answers themselves, from raw bodies the gateway keeps for
+audit, matched to the receipts' hashes. They also compare the receipts' view of each miner with their
+own hidden tests (tolerance 0.5).
+
+Which requests are re-checked is decided after the fact, by the chain. The hash of the block 60 blocks
+after the receipt's block (about 15 s locally; 3 blocks, about 36 s, elsewhere) picks the sample. The
+gateway keeps bodies only for that sample (`gateway.auditRate`, default 20%) and deletes the rest as
+soon as the sample is decided. When it answers, it can't know which requests will be audited, so it
+can't behave well only on those.
+
+A failed audit distrusts the gateway. An audit fails when:
+- the gateway's verdicts differ from the validator's own run of the checker;
+- a sampled request's bodies are gone;
+- the payload hash that seeds the miner assignment isn't the customer's real payload;
+- a receipt names a backdated block. The validator checks the block's on-chain timestamp against
+  the receipt's time. Allowing 10 s locally and 20 s elsewhere means any block the gateway may
+  legally name still has its deciding block in the future.
+
+A gateway that keeps less than the validator's own audit rate (`validator.sampleRate`) is distrusted.
+
+**A majority that is wrong together.** Consensus checkers pass answers that agree with each other, so
+miners that copy one bad answer would win. Checkers can therefore supply **canaries**: requests
+generated from a seed, whose right answer the checker knows. The gateway mixes them into real traffic
+(`gateway.canaryEverySec`). They look the same to miners, are never billed, never count for weights,
+and their receipts carry the seed.
+
+Each miner's vote then counts in proportion to its record on its last 20 canaries (0.5 with no
+record). That weight is computed only from published receipts, so validators rebuild exactly the
+weights the gateway used and re-check consensus verdicts. Validators regenerate every canary from its
+seed and re-judge the sampled ones, so canary results can't be invented. In a live run, 23 canaries put
+the good miner at 0.955 and the bad one at 0.045.
+
+**Gamma buys influence: a deliberate trade-off.** Gamma-paid requests always count, so someone
+willing to burn alpha can send traffic that counts toward weights. That is the intended design, not an
+oversight:
+- **It costs real value.** Spending gamma burns alpha, and the value goes to the subnet's alpha holders,
+  not to the person buying influence or to the operator.
+- **It is demand.** A subnet's weights should follow what customers actually pay for. Influence in
+  proportion to what someone burns is that.
+- **It is bounded.** Weights are a mean score per miner, so more traffic doesn't by itself move them.
+  Paid traffic can't change how an honest miner scores on the same requests. All it can do is pick the
+  inputs (and, with `k` miners per request, aim them at a miner; see "Grinding" below).
+- **Crafted inputs are checked.** Inputs that only a colluding miner answers well still have to pass the
+  owner's checker. Any gap that opens shows up against the validator's own hidden tests, which distrust
+  the gateway.
+
+Capping each payer's weight (diminishing returns per hotkey) is possible, but a buyer can split spending
+across hotkeys at no cost, so it adds rules without adding protection. Not built.
 
 **Other validators.** Yuma consensus averages every validator's weights, so Flux matters most when
 several validators use the receipts. Receipts are public and checkable against the chain. Python
 validators can use `python/flux_verify`, which verifies a gateway's receipts with the official SDK
-and returns the same weights as the TypeScript validator (parity-tested, and checked live in
-`flux demo`). It checks receipts only; the miner-log, coverage and hidden-test checks need access
-to the miners.
+and returns the same weights as the TypeScript validator. It is parity-tested and checked live in
+`flux demo`. It checks receipts only. The miner-log, assignment, audit and hidden-test checks need
+access to the miners and the gateway.
 
 **Still open:**
-- A gateway can sign a failing "timeout" receipt for a call it never made. That lowers the miner's
-  receipt score, and the hidden-test cross-check catches it only once the difference exceeds 0.5.
-- Consensus checkers fail if most miners are wrong in the same way; hidden tests with known answers
-  are the backstop. See [writing-checkers.md](writing-checkers.md).
-- With very many miners, calling every miner for every request is costly. Sampling miners by a hash
-  of the request (which a validator can recompute) is the natural extension, but a gateway that can
-  choose request ids could grind for a favourable sample. Not built.
-- Gamma-paid traffic still lets someone who is willing to burn value buy influence, in proportion to
-  what they burn.
-- The audit endpoint keeps raw request and response bodies for one hour (configurable, or 0 to turn
-  it off), so validators can re-check samples. That's customer data held for a short time.
+- **Grinding the assignment** (only with `k` miners per request). Near a window boundary, a gateway can
+  name a block in either of two windows, so it can choose between two seeds. A paying customer, or a
+  gateway paying itself, can also try payloads until one is assigned to a chosen miner. Because weights
+  are a mean score, extra requests alone don't help that miner. They matter only together with crafted
+  inputs, which still face the checker and the hidden tests. Self-paid transfers count for nothing by
+  default on real networks, and gamma costs burned alpha.
+- **Leaked canaries.** Canaries only help while miners can't tell them from customer requests. A gateway
+  that tells a friendly miner which requests are canaries is colluding with it, and canaries can't
+  detect that.
+- **Rare lies.** Audits are a sample. A gateway that lies about a few requests is caught with
+  probability `auditRate` for each one, so it is caught after about `1 / auditRate` lies on average,
+  not on the first.
+- **Customer data held.** The sampled share of request and response bodies is kept for up to an hour
+  (`gateway.auditRetentionSec`, or 0 to keep none and fail every audit). The rest is deleted within
+  seconds.
+- **Timing tested on the local chain only.** The timing values for 12-second blocks (3-block delay,
+  20 s tolerance) follow from the same rule as the local ones, but have only run on the local chain.

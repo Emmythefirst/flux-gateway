@@ -29,8 +29,8 @@ npm run flux -- demo                  # paid with test TAO and an API key
 npm run flux -- demo --gamma          # paid with gamma by a customer using the official btcli (run `npm run py:setup` once)
 npm run flux -- demo --commit-reveal  # with commit-reveal on, as CI runs it (needs live drand)
 npm run flux -- demo --hosted         # Flux as a validator's service on a subnet another team owns
-npm run flux -- demo --multi          # two gateways, one starving the best miner: caught, dropped, rewards keep flowing
-npm test                              # 68 unit tests, including parity with the official Python SDK
+npm run flux -- demo --multi          # three gateways: one starves the best miner, one fakes its failures; both caught
+npm test                              # 96 unit tests, including parity with the official Python SDK
 ```
 
 Ports used: 9944/9945 (chain), 8080 (gateway and dashboard), 8091/8092 (miners). npm may warn that
@@ -44,7 +44,8 @@ local chain container, keeps its state in `.flux/demo/`, and exits non-zero if a
 1. A customer calls the gateway: with an API key (paying with test TAO deposited on chain), or by
    signing with a hotkey that spent **gamma** at Flux (Bittensor's subnet-service standard, so
    `btcli service call` works with no Flux-specific client).
-2. The gateway sends the request to every miner, signed with btauth/1.
+2. The gateway sends the request to every miner (or, on a large subnet, to `k` miners picked by the
+   chain's block hash and the payload, not by the gateway), signed with btauth/1.
 3. The subnet owner's checker, `check(request, response) -> { pass, score, reason }`, scores each
    answer. The example task is invoice extraction: schema, line maths, total, and every field found
    in the source text.
@@ -55,17 +56,20 @@ local chain container, keeps its state in `.flux/demo/`, and exits non-zero if a
    chain). It can score from **several gateways**, trusting each separately. A gateway is dropped if
    any check fails:
    - its signer isn't allowed by the chain
-   - a sampled re-check disagrees
+   - a re-check of the requests a later block sampled disagrees, or their bodies are gone
    - miners' own call logs show withheld receipts
-   - its receipts show it left a miner out (starvation)
+   - its receipts show it left out a miner the chain assigned (starvation), or called one it didn't
+   - it claims miners failed calls they never received
    - its receipts contradict the validator's hidden tests
 
    The checks never add to a miner's score.
 
 Validators written in Python can verify a gateway and get the same weights with
 [`python/flux_verify`](python/flux_verify/__init__.py) (`python -m flux_verify --gateway URL --netuid N`).
-Subnets without a single checkable answer can use the consensus checker; see
-[docs/writing-checkers.md](docs/writing-checkers.md).
+Subnets without a single checkable answer can use the consensus checker. Its votes are weighted by
+each miner's record on canaries (known-answer requests), so a majority that's wrong together loses;
+see [docs/writing-checkers.md](docs/writing-checkers.md). What a dishonest gateway can still do is in
+[docs/real-vs-simulated.md](docs/real-vs-simulated.md#still-trusted-and-what-an-attacker-could-still-do).
 
 ## What's real vs local-only
 

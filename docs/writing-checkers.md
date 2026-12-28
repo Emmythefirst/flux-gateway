@@ -10,7 +10,8 @@ images and predictions.
 interface Checker<Req, Res> {
   name: string
   check(request: Req, response: Res): CheckResult | Promise<CheckResult>            // judge one answer
-  checkAll?(request: Req, responses: (Res | undefined)[]): CheckResult[] | Promise<CheckResult[]>  // judge them together
+  checkAll?(request: Req, responses: (Res | undefined)[], ctx: { weights: number[] }): CheckResult[] | Promise<CheckResult[]>  // judge them together
+  canary?(seed: number): { request: Req; judge(response: Res | undefined): number /* 0..1 */ }      // a known-answer request
 }
 interface CheckResult { pass: boolean; score: number /* 0..1 */; reason: string }
 ```
@@ -21,7 +22,14 @@ interface CheckResult { pass: boolean; score: number /* 0..1 */; reason: string 
 
 When `checkAll` exists, Flux calls it once with every miner's answer to the request. The gateway
 uses it when scoring, and the validator uses the same function when it re-checks a sample, so the
-two can't drift apart.
+two can't drift apart. `ctx.weights` gives each answer's vote weight, from its miner's canary record
+(see below), or 1 for every answer when no canaries run.
+
+`canary(seed)` returns a request whose right answer the checker knows, and a `judge` that scores an
+answer against it. It must be deterministic: validators regenerate the canary from the seed in the
+receipt. A canary passes at a score of 0.5 or more. Both examples have one: the invoice checker
+generates an invoice and knows its true extraction, and the consensus checker asks for a seeded
+sentence to be restated.
 
 ## Four patterns, from strongest to weakest
 
@@ -29,7 +37,7 @@ two can't drift apart.
 |---|---|---|
 | **Deterministic constraints**: schema, maths, grounding in the input, compiles, passes tests | extraction, code, structured data, anything with a verifiable shape | `src/examples/invoice/checker.ts` |
 | **Known answers**: the validator's hidden tests have ground truth | any task where you can make test cases | the validator's hidden invoices |
-| **Consensus between miners**: answers that agree with a strict majority pass | free text, labels, short answers from models | `src/examples/consensus/checker.ts` |
+| **Consensus between miners**: answers that hold most of the vote weight pass | free text, labels, short answers from models | `src/examples/consensus/checker.ts` |
 | **Model-graded**: a judge model scores the answer | open-ended generation | not included (it needs a model; the interface supports it) |
 
 Most real subnets combine several. For example, a summarisation subnet could require valid JSON and
@@ -40,15 +48,24 @@ wrong together.
 ## The consensus checker
 
 `consensusChecker()` scores each text answer by its average agreement with the other answers
-(word-set overlap after light normalisation), and passes only the members of the largest group of
-mutually agreeing answers, if that group is a strict majority.
+(word-set overlap after light normalisation). It passes only the members of the heaviest group of
+mutually agreeing answers, if that group holds more than half of the vote weight. With equal weights,
+that means a strict majority.
 
 - **Fewer than 3 answers:** nobody passes, because two answers agreeing proves nothing.
 - **No majority:** nobody passes, and nobody is charged.
 - **Outliers:** rejected, with their average agreement given as the reason.
 
-**Its limit:** if most miners are wrong in the same way (they copy each other, or share a bad model),
-the majority is wrong. That's why Flux doesn't rely on the checker alone.
+**A majority that's wrong together.** If most miners are wrong in the same way (they copy each other,
+or share a bad model), an unweighted majority is wrong. So turn on canaries (`gateway.canaryEverySec`,
+for example 30). Each miner's vote then counts in proportion to its record on its last 20 canaries,
+or 0.5 with no record yet. Three miners that agree with each other but fail canaries lose to two that
+get canaries right (tested in `test/reliability.test.ts`).
+
+The weights are computed only from the gateway's published canary receipts, so a validator re-checking
+a request rebuilds them exactly. Canaries help only while miners can't tell them from customer
+requests. They look the same on the wire, and they are one more reason Flux doesn't rely on the checker
+alone.
 
 ## Why a weaker checker doesn't break Flux
 
