@@ -1,4 +1,4 @@
-// `flux demo --multi`: five gateways on one subnet, four of them misbehaving.
+// `flux demo --multi`: six gateways on one subnet, five of them misbehaving.
 //   Gateway A: the subnet owner's (honest).
 //   Gateway B: a second validator's published service, run with a TEST-ONLY fault switch that makes it
 //              never call the best miner (starvation).
@@ -8,6 +8,8 @@
 //              once the sample is decided.
 //   Gateway E: a fifth validator's service that records the best miner's good answers as failed. Caught
 //              from the miner's own copy of each request and answer: every receipt, not a sample.
+//   Gateway F: a sixth validator's service that records the bad miner's failing answers as passing, and the
+//              bad miner keeps its copies to itself. Those receipts earn it nothing: it can't show its answers.
 // The validator scores from all four, trusts each separately, catches B, C and D from their own receipts,
 // the miners' logs and its audits, drops them, and keeps setting weights from A. Fresh local chain.
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, createWriteStream } from 'node:fs'
@@ -43,14 +45,14 @@ export async function demoMulti(): Promise<boolean> {
   const t0 = Date.now()
   process.env.FLUX_HOME = join(process.env.FLUX_HOME ?? '.flux', 'demo')
   rmSync(fluxHome(), { recursive: true, force: true })
-  const homeA = fluxHome(), homeB = join(homeA, 'gateway-b'), homeC = join(homeA, 'gateway-c'), homeD = join(homeA, 'gateway-d'), homeE = join(homeA, 'gateway-e')
-  const A = 'http://127.0.0.1:8080', B = 'http://127.0.0.1:8081', C = 'http://127.0.0.1:8082', D = 'http://127.0.0.1:8083', E = 'http://127.0.0.1:8084'
+  const homeA = fluxHome(), homeB = join(homeA, 'gateway-b'), homeC = join(homeA, 'gateway-c'), homeD = join(homeA, 'gateway-d'), homeE = join(homeA, 'gateway-e'), homeF = join(homeA, 'gateway-f')
+  const A = 'http://127.0.0.1:8080', B = 'http://127.0.0.1:8081', C = 'http://127.0.0.1:8082', D = 'http://127.0.0.1:8083', E = 'http://127.0.0.1:8084', F = 'http://127.0.0.1:8085'
   const base = defaultConfig()
-  saveConfig({ ...base, gateway: { ...base.gateway, auditRate: 1 }, validator: { ...base.validator, sampleRate: 1, intervalSec: 3, gateways: [A, B, C, D, E] } })
+  saveConfig({ ...base, gateway: { ...base.gateway, auditRate: 1 }, validator: { ...base.validator, sampleRate: 1, intervalSec: 3, gateways: [A, B, C, D, E, F] } })
   const cfg = loadConfig()
   await cryptoReady()
-  say(c.bold('Flux demo: five gateways on one subnet; four misbehave: starving, faking failures, deleting audit data, lying about scores'))
-  say(c.dim('Gateways B to E run with TEST-ONLY fault switches (skip / fake-timeout / misscore of UID 2, drop-bodies). Detection uses only real receipts, miner logs and copies, audits and chain state.'))
+  say(c.bold('Flux demo: six gateways on one subnet; five misbehave: starving, faking failures, deleting audit data, lying against and for miners'))
+  say(c.dim('Gateways B to F run with TEST-ONLY fault switches (skip / fake-timeout / misscore of UID 2, drop-bodies, inflate UID 3, whose miner also hides its copies). Detection uses only real receipts, miner logs and copies, audits and chain state.'))
   let api: Api | undefined, stack: Stack | undefined
   const extra: ReturnType<typeof spawn>[] = []
   try {
@@ -62,7 +64,7 @@ export async function demoMulti(): Promise<boolean> {
     const alice = keyFromUri('//Alice')
     const good = keyFromUri(cfg.keys.minerGoodHot).address, bad = keyFromUri(cfg.keys.minerBadHot).address
 
-    // four more validators run gateways B to E as their published services (no owner rights)
+    // five more validators run gateways B to F as their published services (no owner rights)
     async function serviceValidator(n: number, url: string, home: string, port: number) {
       const v = { cold: keyFromUri(`//FluxValidator${n}`), hot: keyFromUri(`//FluxValidator${n}/hot`) }
       await send(api!, api!.tx.utility.batchAll([api!.tx.balances.transferKeepAlive(v.cold.address, 2000n * TAO), api!.tx.balances.transferKeepAlive(v.hot.address, TAO)]), alice, `fund v${n}`)
@@ -80,6 +82,7 @@ export async function demoMulti(): Promise<boolean> {
     const v3uid = await serviceValidator(3, C, homeC, 8082)
     const v4uid = await serviceValidator(4, D, homeD, 8083)
     const v5uid = await serviceValidator(5, E, homeE, 8084)
+    const v6uid = await serviceValidator(6, F, homeF, 8085)
 
     // the validator also shops at gateway A like any customer, with known-answer requests (mystery shopping)
     const shopper = keyFromUri('//FluxMysteryShopper')
@@ -87,15 +90,16 @@ export async function demoMulti(): Promise<boolean> {
     cfg.validator.mystery = { everySec: 8, keys: { [A]: createApiKey(openDb(dbPath()), shopper.address).key } }
     saveConfig(cfg)
 
+    process.env.FLUX_MINER_WITHHOLD_COPIES = bad // TEST-ONLY: the bad miner keeps its copies to itself
     stack = await startServices('files')
-    for (const [home, fault, name] of [[homeB, `skip:${good}`, 'gateway-b'], [homeC, `fake-timeout:${good}`, 'gateway-c'], [homeD, 'drop-bodies', 'gateway-d'], [homeE, `misscore:${good}`, 'gateway-e']]) {
+    for (const [home, fault, name] of [[homeB, `skip:${good}`, 'gateway-b'], [homeC, `fake-timeout:${good}`, 'gateway-c'], [homeD, 'drop-bodies', 'gateway-d'], [homeE, `misscore:${good}`, 'gateway-e'], [homeF, `inflate:${bad}`, 'gateway-f']]) {
       const out = createWriteStream(join(homeA, 'logs', `${name}.log`))
       const p = spawn(process.execPath, ['--import', 'tsx', 'src/gateway/server.ts'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, FLUX_HOME: home, FLUX_FAULT: fault } })
       p.stdout!.pipe(out); p.stderr!.pipe(out); extra.push(p)
     }
     const infoOf = (url: string) => until(async () => { const r = await fetch(`${url}/v1/info`); return r.ok ? r.json() : undefined }, 60_000)
-    const infoA: any = await infoOf(A), infoB: any = await infoOf(B), infoC: any = await infoOf(C), infoD: any = await infoOf(D), infoE: any = await infoOf(E)
-    if (!infoA || !infoB || !infoC || !infoD || !infoE) throw new Error('a gateway did not start; see logs/')
+    const infoA: any = await infoOf(A), infoB: any = await infoOf(B), infoC: any = await infoOf(C), infoD: any = await infoOf(D), infoE: any = await infoOf(E), infoF: any = await infoOf(F)
+    if (!infoA || !infoB || !infoC || !infoD || !infoE || !infoF) throw new Error('a gateway did not start; see logs/')
     const neurons = await metagraph(api, netuid)
     const uidOf = new Map(neurons.map(n => [n.hotkey, n.uid]))
     const goodUid = uidOf.get(good)!, badUid = uidOf.get(bad)!, vUid = uidOf.get(keyFromUri(cfg.keys.validatorHot).address)!
@@ -104,7 +108,7 @@ export async function demoMulti(): Promise<boolean> {
     const gwStatus = (url: string) => status()?.gateways?.find((g: any) => g.url === url)
 
     // ---- 1 ----
-    step(1, 'Five gateways serve the same subnet, each allowed by the chain')
+    step(1, 'Six gateways serve the same subnet, each allowed by the chain')
     const subnetOwner = await ownerHotkey(api, netuid)
     const trustA = await trustedServiceHotkey(api, netuid, infoA.gateway_hotkey), trustB = await trustedServiceHotkey(api, netuid, infoB.gateway_hotkey)
     check(trustA.ok && trustA.role === 'owner' && infoA.gateway_hotkey === subnetOwner, `gateway A signs as the subnet owner hotkey (chain: SubnetOwnerHotkey)`)
@@ -115,6 +119,8 @@ export async function demoMulti(): Promise<boolean> {
     check(trustD.ok && trustD.role === 'validator' && infoD.audit_rate === 1, `gateway D signs as validator uid ${v4uid}, allowed by the chain, and says it keeps 100% of bodies for audit`)
     const trustE = await trustedServiceHotkey(api, netuid, infoE.gateway_hotkey)
     check(trustE.ok && trustE.role === 'validator', `gateway E signs as validator uid ${v5uid}, allowed by the chain`)
+    const trustF = await trustedServiceHotkey(api, netuid, infoF.gateway_hotkey)
+    check(trustF.ok && trustF.role === 'validator', `gateway F signs as validator uid ${v6uid}, allowed by the chain`)
 
     // customers with credit on both gateways
     const customer = keyFromUri(cfg.keys.customer)
@@ -123,16 +129,17 @@ export async function demoMulti(): Promise<boolean> {
     const keyC = createApiKey(openDb(join(homeC, 'flux.db')), customer.address).key
     const keyD = createApiKey(openDb(join(homeD, 'flux.db')), customer.address).key
     const keyE = createApiKey(openDb(join(homeE, 'flux.db')), customer.address).key
-    await send(api, api.tx.utility.batchAll([infoA, infoB, infoC, infoD, infoE].map(i => api!.tx.balances.transferKeepAlive(i.billing_address, TAO))), customer, 'deposits')
+    const keyF = createApiKey(openDb(join(homeF, 'flux.db')), customer.address).key
+    await send(api, api.tx.utility.batchAll([infoA, infoB, infoC, infoD, infoE, infoF].map(i => api!.tx.balances.transferKeepAlive(i.billing_address, TAO))), customer, 'deposits')
     const bal = async (url: string, key: string) => Number(((await fetch(`${url}/v1/balance`, { headers: { authorization: `Bearer ${key}` } }).then(r => r.json())) as any).remaining_tao)
     await send(api, api.tx.balances.transferKeepAlive(infoA.billing_address, 2n * TAO), shopper, 'shopper deposit')
-    await until(async () => ((await bal(A, keyA)) >= 1 && (await bal(B, keyB)) >= 1 && (await bal(C, keyC)) >= 1 && (await bal(D, keyD)) >= 1 && (await bal(E, keyE)) >= 1 ? true : undefined), 90_000)
+    await until(async () => ((await bal(A, keyA)) >= 1 && (await bal(B, keyB)) >= 1 && (await bal(C, keyC)) >= 1 && (await bal(D, keyD)) >= 1 && (await bal(E, keyE)) >= 1 && (await bal(F, keyF)) >= 1 ? true : undefined), 90_000)
     // the starvation check only expects miners seen serving for longer than its grace period
     await until(async () => (status() ? true : undefined), 60_000)
     await sleep(22_000)
 
     // ---- 2 ----
-    step(2, 'Customers use all five; B leaves the best miner out, C claims it timed out, D answers normally, E calls its answers wrong')
+    step(2, 'Customers use all six; B starves the best miner, C fakes its timeouts, D looks normal, E calls its answers wrong, F calls the bad miner right')
     const post = (url: string, key: string) => fetch(`${url}/v1/extract`, { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(generateInvoice(Math.floor(Math.random() * 1e9)).request) }).then(async r => ({ status: r.status, body: await r.json() as any }))
     const a1 = await post(A, keyA)
     const paidBlock = await bestBlock(api)
@@ -149,6 +156,9 @@ export async function demoMulti(): Promise<boolean> {
     const es = [await post(E, keyE), await post(E, keyE)]
     const eGood = es.flatMap(r => (r.body.receipts ?? []) as Receipt[]).filter(r => r.miner_uid === goodUid)
     check(eGood.length === 2 && eGood.every(r => r.status === 'ok' && !r.pass && verifyReceipt(r, infoE.gateway_hotkey, genesis).ok), `via gateway E: 2 requests; E's signed receipts say UID ${goodUid}'s answers failed ("${eGood[0]?.reason}"), so the customer got nothing and paid nothing`)
+    const fs = [await post(F, keyF), await post(F, keyF)]
+    const fBad = fs.flatMap(r => (r.body.receipts ?? []) as Receipt[]).filter(r => r.miner_uid === badUid)
+    check(fBad.length === 2 && fBad.every(r => r.pass && r.score === 1 && r.paid && verifyReceipt(r, infoF.gateway_hotkey, genesis).ok), `via gateway F: 2 paid requests; F's signed receipts say UID ${badUid}'s answers passed with score 1 (they drop a line item)`)
 
     // ---- 3 ----
     step(3, 'The validator checks each gateway separately')
@@ -160,6 +170,8 @@ export async function demoMulti(): Promise<boolean> {
     check(!!caughtD, `gateway D distrusted: ${caughtD?.reason ?? gwStatus(D)?.reason ?? 'no verdict'} (a later block picked those requests for audit after D had answered; D had already deleted them)`)
     const caughtE = await until(async () => { const x = gwStatus(E); return x && x.trusted === false && /miner's own copy/.test(x.reason) ? x : undefined }, 120_000)
     check(!!caughtE, `gateway E distrusted: ${caughtE?.reason ?? gwStatus(E)?.reason ?? 'no verdict'} (UID ${goodUid} kept a copy of each request and its answer; the checker passes them)`)
+    const caughtF = await until(async () => { const x = gwStatus(F); return x && x.trusted === false && x.withheldCopies >= 2 ? x : undefined }, 120_000)
+    check(!!caughtF, `gateway F distrusted: ${caughtF?.reason ?? gwStatus(F)?.reason ?? 'no verdict'}; and even before that, UID ${badUid} earned nothing from F's ${caughtF?.withheldCopies ?? 0} favourable receipts: it kept its copies to itself, so it can't show the answers it would be paid for`)
     const a = gwStatus(A)
     check(!!a && a.trusted === true, `gateway A still trusted: ${a?.reason ?? 'no verdict'}`)
     const shopped = await until(async () => { const x = gwStatus(A); return x?.mystery?.answered >= 2 ? x.mystery : undefined }, 90_000)
@@ -172,9 +184,9 @@ export async function demoMulti(): Promise<boolean> {
       const s = status()
       return lu > paidBlock && s?.trustedGateways?.length === 1 && s.trustedGateways[0] === A ? s : undefined
     }, 240_000)
-    check(!!set, `validator set weights from 1 of 5 gateways (${set?.trustedGateways?.join(', ') ?? 'none'})`)
+    check(!!set, `validator set weights from 1 of 6 gateways (${set?.trustedGateways?.join(', ') ?? 'none'})`)
     const fromA: Receipt[] = ((await fetch(`${A}/v1/receipts?after=0&limit=500`).then(r => r.json())) as any).receipts.filter((r: Receipt) => verifyReceipt(r, infoA.gateway_hotkey, genesis).ok)
-    const expected = weightsFromReceipts(fromA, uidOf, new Set([subnetOwner, keyFromUri(cfg.keys.validatorHot).address, infoB.gateway_hotkey, infoC.gateway_hotkey, infoD.gateway_hotkey, infoE.gateway_hotkey]), paymentWeightsFor(cfg.network, cfg.validator.paymentWeights))
+    const expected = weightsFromReceipts(fromA, uidOf, new Set([subnetOwner, keyFromUri(cfg.keys.validatorHot).address, infoB.gateway_hotkey, infoC.gateway_hotkey, infoD.gateway_hotkey, infoE.gateway_hotkey, infoF.gateway_hotkey]), paymentWeightsFor(cfg.network, cfg.validator.paymentWeights))
     const onChain = (await q.weights(netuid, vUid)).toJSON() as [number, number][]
     const nz = (rows: [number, number][]) => JSON.stringify(rows.filter(([, w]) => w > 0))
     check(nz(onChain) === nz(expected.uids.map((u, i) => [u, expected.weights[i]])), `on-chain weights ${JSON.stringify(onChain)} = weights recomputed from gateway A's verified receipts alone`)

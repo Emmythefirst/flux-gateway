@@ -74,6 +74,7 @@ class Gateway {
   audited = new Set<string>()
   minerChecked = new Set<string>()       // requests re-checked from the miners' own copies
   minerCheckedCount = 0
+  withheldCopies = new Set<string>()     // `${request_id}:${miner}` receipts whose miner couldn't show its answer
   auditRate: number | null = null        // share of requests whose bodies it says it keeps (from /v1/info)
   disagreements = 0                      // failed audits: wrong verdicts, missing bodies, backdated blocks
   auditFailures: { request_id: string; why: string }[] = []
@@ -124,10 +125,10 @@ async function auditOne(g: Gateway, r: Receipt, ours: Receipt[]): Promise<'agree
 }
 
 /** The miners' own copies of requests they were sent and answers they gave (kept a few minutes). */
-async function minerCopies(m: Neuron, ids: string[]): Promise<Record<string, { request: string; response: string }>> {
+async function minerCopies(m: Neuron, ids: string[]): Promise<Record<string, { request: string; response: string }> | null> {
   const target = `/copies?ids=${ids.map(encodeURIComponent).join(',')}`
   const res = await fetch(`http://${m.axon!.ip}:${m.axon!.port}${target}`, { headers: btSign(me, { method: 'GET', target, body: new Uint8Array(), receiver: m.hotkey }), signal: AbortSignal.timeout(cfg.gateway.minerTimeoutMs) }).catch(() => null)
-  if (!res?.ok) return {}
+  if (!res?.ok) return null
   return ((await res.json()) as any).copies ?? {}
 }
 
@@ -222,17 +223,28 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     due.push([id, rs])
     for (const x of rs) if (x.status === 'ok') byMinerIds.set(x.miner_hotkey, [...(byMinerIds.get(x.miner_hotkey) ?? []), id])
   }
-  const copies = new Map<string, Record<string, { request: string; response: string }>>() // miner -> id -> copy
+  const copies = new Map<string, Record<string, { request: string; response: string }> | null>() // miner -> id -> copy; null = unreachable
   for (const [hk, ids] of byMinerIds) {
     const m = miners.find(n => n.hotkey === hk)
-    if (!m?.axon) continue
-    const got: Record<string, { request: string; response: string }> = {}
-    for (let i = 0; i < ids.length; i += 50) Object.assign(got, await minerCopies(m, ids.slice(i, i + 50)))
+    if (!m?.axon) { copies.set(hk, null); continue }
+    let got: Record<string, { request: string; response: string }> | null = {}
+    for (let i = 0; i < ids.length && got; i += 50) { const part = await minerCopies(m, ids.slice(i, i + 50)); got = part ? Object.assign(got, part) : null }
     copies.set(hk, got)
   }
   for (const [id, rs] of due) {
-    g.minerChecked.add(id)
     const okRs = rs.filter(x => x.status === 'ok')
+    // credit needs evidence: a miner must be able to show the answer it is being paid for. One that can't
+    // (or won't: a friend the gateway lies for keeps quiet) earns nothing from that receipt.
+    const age = Date.now() - Date.parse(rs[0].ts)
+    if (okRs.some(x => copies.get(x.miner_hotkey) === null) && age < MINER_COPY_MAX_AGE_MS - 60_000) continue // unreachable: try again later
+    g.minerChecked.add(id)
+    for (const x of okRs) {
+      const c = copies.get(x.miner_hotkey)?.[id]
+      if (!c || sha256Hex(c.response) !== x.response_sha256) {
+        g.withheldCopies.add(`${id}:${x.miner_hotkey}`)
+        if (x.paid) log(`[${g.url}] miner uid ${uidOf.get(x.miner_hotkey)} can't show its answer to ${id}: that receipt earns it nothing`)
+      }
+    }
     const req = okRs.map(x => copies.get(x.miner_hotkey)?.[id]?.request).find(b => typeof b === 'string' && sha256Hex(b) === rs[0].request_sha256)
     const responses = Object.fromEntries(okRs.map(x => [x.miner_hotkey, copies.get(x.miner_hotkey)?.[id]?.response]))
     const v = await recheck(checker, rs, req, responses, x => weightsFor(g, x), 'miners')
@@ -282,7 +294,7 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
   g.phantom.observe(epoch, judged.phantom)
   const phantom = g.phantom.verdict(epoch)
   for (const [hk, ids] of judged.phantom) log(`[${g.url}] phantom failures: ${ids.length} receipt(s) claim miner uid ${uidOf.get(hk)} failed calls it never received, while it answered our own tests`)
-  g.scoring = g.window.filter(r => !judged.excluded.has(`${r.request_id}:${r.miner_hotkey}`))
+  g.scoring = g.window.filter(r => !judged.excluded.has(`${r.request_id}:${r.miner_hotkey}`) && !g.withheldCopies.has(`${r.request_id}:${r.miner_hotkey}`))
 
   // 6. what its receipts say about each miner vs what our own hidden tests saw
   const mismatches = crossCheck(means(tallyReceipts(g.scoring, paymentWeights)), groundTruth(), cfg.validator.crossCheckTolerance ?? 0.5)
@@ -305,7 +317,7 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     ...status, trusted: problems.length === 0, reason: problems.join('; ') || 'all checks passed',
     gatewayDisagreements: g.disagreements, auditFailures: g.auditFailures, auditRate: g.auditRate, crossCheckMismatches: mismatches, rejectedReceipts: g.rejected,
     verifiedReceipts: g.window.length, receiptIds: [...new Set(g.window.map(r => r.request_id))],
-    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, steered, fanout: g.all.at(-1)?.fanout ?? null, fanoutChanges: kChanges, minerChecked: g.minerCheckedCount, mystery: { ...g.mystery, meanTruth: g.mystery.answered ? Math.round((g.mystery.truthSum / g.mystery.answered) * 1000) / 1000 : null }, beaconGaps, beaconDropped, canaries: new Set(g.canaries.map(c => c.request_id)).size,
+    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, steered, fanout: g.all.at(-1)?.fanout ?? null, fanoutChanges: kChanges, minerChecked: g.minerCheckedCount, withheldCopies: g.window.filter(r => r.paid && g.withheldCopies.has(`${r.request_id}:${r.miner_hotkey}`)).length, mystery: { ...g.mystery, meanTruth: g.mystery.answered ? Math.round((g.mystery.truthSum / g.mystery.answered) * 1000) / 1000 : null }, beaconGaps, beaconDropped, canaries: new Set(g.canaries.map(c => c.request_id)).size,
     reliability: Object.fromEntries(miners.map(m => [uidOf.get(m.hotkey), Math.round(reliabilityAt(g.canaries, m.hotkey, Date.now()) * 1000) / 1000])), phantom, failureReceiptsCounted: judged.counted, failureReceiptsExcluded: judged.excluded.size,
   }
 }

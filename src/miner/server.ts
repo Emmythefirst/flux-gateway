@@ -123,7 +123,7 @@ createServer(async (req, res) => {
     const responseSha = sha256Hex(out)
     const sig = u8aToHex(me.sign(minerResponseMessage(request_id, responseSha, caller)))
     record({ request_id, caller, miner: me.address, method: 'POST', target: req.url!, nonce: lower(req.headers, 'x-bittensor-nonce'), request_sha256: sha256Hex(body), request_signature: lower(req.headers, 'x-bittensor-signature'), response_sha256: responseSha, at: Date.now() })
-    copies.set(request_id, { request: body.toString('utf8'), response: out.toString('utf8'), at: Date.now() })
+    if (process.env.FLUX_MINER_WITHHOLD_COPIES !== me.address) copies.set(request_id, { request: body.toString('utf8'), response: out.toString('utf8'), at: Date.now() }) // TEST-ONLY switch: a miner that keeps quiet
     res.writeHead(200, { 'content-type': 'application/json', [MINER_SIGNATURE_HEADER]: sig }).end(out)
     console.log(`answered ${request_id} for ${caller.slice(0, 8)}… (${mode})`)
   } catch (e) {

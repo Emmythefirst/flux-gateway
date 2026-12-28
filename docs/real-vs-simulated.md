@@ -133,9 +133,14 @@ even once. In the multi-gateway demo, gateway E records the best miner's good an
 customer gets nothing and pays nothing, so no sample would ever look at those requests, but the miner's
 copies catch it.
 
-A miner that colludes with the gateway can withhold its copies, so lies that *favour* a miner are left to
-the second way and to the hidden tests. Checkers that compare answers (consensus) need every miner's
-copy of a request.
+**Credit needs evidence.** A miner that colludes with the gateway could keep its copies to itself, so a
+lie in its favour couldn't be checked. So a receipt earns weight only if its miner can show the answer it
+is being paid for. If the validator asks and the copy isn't there (or doesn't match the receipt), that
+receipt is dropped from scoring. An unreachable miner is retried for 4 minutes first. A favourable lie
+then pays only if the miner reveals the answer, and revealing it gets the lie caught. In the
+multi-gateway demo, gateway F records the bad miner's wrong answers as passing, and the bad miner hides
+its copies. Those receipts earn it nothing, and F's sampled audits fail as well. Checkers that compare
+answers (consensus) need every miner's copy to re-check a request.
 
 **A sample, from the gateway's own store.** Which requests are re-checked is decided after the fact,
 by the chain. The hash of the block 60 blocks
@@ -229,10 +234,10 @@ access to the miners and the gateway.
   a checker's `canary(seed)` must draw from the same kind of requests customers send. A mystery shopper
   must also be a customer the gateway can't single out: on a real network, the account that pays should
   not be traceable to the validator on chain.
-- **Rare lies in a miner's favour.** Lies against a miner are caught on every request from the miner's
-  copies. Lies that favour a colluding miner (it keeps quiet) are caught only by the sampled audit, with
-  probability `auditRate` each, so after about `1 / auditRate` such lies on average, or by the hidden
-  tests once they add up.
+- **Lies with no payout.** A lie that earns nobody weight can't be caught from copies. One example is
+  calling a colluding miner's wrong answer right while it keeps quiet: its receipt is excluded, but the
+  customer may still have been served that wrong answer. Such a lie is caught by the sampled audit
+  (probability `auditRate` each) or by mystery shopping.
 - **Customer data held.** Checking answers means someone keeps them for a while:
   - the gateway keeps the sampled share of request and response bodies for 10 minutes
     (`gateway.auditRetentionSec`; 0 keeps none, and then every sampled audit fails), and deletes the rest
