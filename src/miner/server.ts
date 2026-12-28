@@ -12,8 +12,9 @@
 // permitted validators so they can catch a gateway that withholds receipts.
 //   POST /extract   the task
 //   GET  /log?after=<seq>   this miner's log (btauth/1 from a permitted validator)
-//   GET  /copies?ids=a,b    its own copies of those requests and its answers, kept 10 minutes (validators
-//                           re-check every receipt about this miner from them, not just a sample)
+//   GET  /copies?ids=a,b    its own copies of those requests and its answers (validators re-check every
+//                           receipt about this miner from them, not just a sample). A copy is deleted once
+//                           every validator reading this miner's log has fetched it, else after 5 minutes
 import { createServer, type IncomingMessage } from 'node:http'
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -64,8 +65,10 @@ function record(e: Omit<MinerLogEntry, 'seq'>) {
 }
 
 // ---- copies of what it was sent and what it answered, so validators can re-check any receipt about it ----
-const COPY_RETENTION_MS = 10 * 60_000
-const copies = new Map<string, { request: string; response: string; at: number }>()
+const COPY_RETENTION_MS = 5 * 60_000
+const copies = new Map<string, { request: string; response: string; at: number; readBy: Set<string> }>()
+const logReaders = new Map<string, number>() // validators that pull our log: the ones who will fetch copies
+const activeReaders = () => { for (const [hk, at] of logReaders) if (Date.now() - at > 10 * 60_000) logReaders.delete(hk); return [...logReaders.keys()] }
 setInterval(() => { const cut = Date.now() - COPY_RETENTION_MS; for (const [k, v] of copies) if (v.at < cut) copies.delete(k) }, 30_000).unref()
 
 const COLLUDED = 'The committee postponed every decision until next year.'
@@ -92,18 +95,24 @@ createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? '/', 'http://x')
     if (req.method === 'GET' && url.pathname === '/log') {
-      try { verify(req.headers, new Uint8Array(), { method: 'GET', target: req.url!, self: me.address, trustedScheme: hk => (validators.has(hk) ? 'sr25519' : undefined), nonceStore: nonces }) }
+      let reader: string
+      try { reader = verify(req.headers, new Uint8Array(), { method: 'GET', target: req.url!, self: me.address, trustedScheme: hk => (validators.has(hk) ? 'sr25519' : undefined), nonceStore: nonces }) }
       catch (e) { res.writeHead(e instanceof AuthError ? 401 : 400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: (e as Error).message })); return }
+      logReaders.set(reader, Date.now())
       const after = Number(url.searchParams.get('after') ?? 0)
       const entries = log.filter(e => e.seq > after).slice(0, 1000)
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ miner: me.address, entries, next: entries.at(-1)?.seq ?? after }))
       return
     }
     if (req.method === 'GET' && url.pathname === '/copies') {
-      try { verify(req.headers, new Uint8Array(), { method: 'GET', target: req.url!, self: me.address, trustedScheme: hk => (validators.has(hk) ? 'sr25519' : undefined), nonceStore: nonces }) }
+      let reader: string
+      try { reader = verify(req.headers, new Uint8Array(), { method: 'GET', target: req.url!, self: me.address, trustedScheme: hk => (validators.has(hk) ? 'sr25519' : undefined), nonceStore: nonces }) }
       catch (e) { res.writeHead(e instanceof AuthError ? 401 : 400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: (e as Error).message })); return }
       const ids = (url.searchParams.get('ids') ?? '').split(',').filter(Boolean).slice(0, 50)
       const out = Object.fromEntries(ids.flatMap(id => { const c = copies.get(id); return c ? [[id, { request: c.request, response: c.response }]] : [] }))
+      // once every validator reading our log has fetched a copy, we don't need to keep it
+      const readers = activeReaders()
+      for (const id of Object.keys(out)) { const c = copies.get(id)!; c.readBy.add(reader); if (readers.every(r => c.readBy.has(r))) copies.delete(id) }
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ miner: me.address, copies: out }))
       return
     }
@@ -123,7 +132,7 @@ createServer(async (req, res) => {
     const responseSha = sha256Hex(out)
     const sig = u8aToHex(me.sign(minerResponseMessage(request_id, responseSha, caller)))
     record({ request_id, caller, miner: me.address, method: 'POST', target: req.url!, nonce: lower(req.headers, 'x-bittensor-nonce'), request_sha256: sha256Hex(body), request_signature: lower(req.headers, 'x-bittensor-signature'), response_sha256: responseSha, at: Date.now() })
-    if (process.env.FLUX_MINER_WITHHOLD_COPIES !== me.address) copies.set(request_id, { request: body.toString('utf8'), response: out.toString('utf8'), at: Date.now() }) // TEST-ONLY switch: a miner that keeps quiet
+    if (process.env.FLUX_MINER_WITHHOLD_COPIES !== me.address) copies.set(request_id, { request: body.toString('utf8'), response: out.toString('utf8'), at: Date.now(), readBy: new Set() }) // TEST-ONLY switch: a miner that keeps quiet
     res.writeHead(200, { 'content-type': 'application/json', [MINER_SIGNATURE_HEADER]: sig }).end(out)
     console.log(`answered ${request_id} for ${caller.slice(0, 8)}… (${mode})`)
   } catch (e) {

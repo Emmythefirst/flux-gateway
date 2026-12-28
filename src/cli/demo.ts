@@ -242,6 +242,9 @@ export async function demo(payment: 'tao' | 'gamma' = 'tao', opts: { commitRevea
     const vlog = join(fluxHome(), 'logs', 'validator.log')
     const audit = await until(async () => (existsSync(vlog) && readFileSync(vlog, 'utf8').includes(`audit ${out.request_id}: agree`)) || undefined, 60_000, 1000)
     check(!!audit && set?.trustGateway === true && set?.rejectedReceipts === 0, `validator re-checked this answer itself once a later block sampled it (audit: agree), hidden tests agree with the receipts, 0 receipts rejected`)
+    // and the gateway didn't keep the customer's data once its only auditor had read it
+    const gone = await until(async () => ((openDb(dbPath()).prepare('SELECT COUNT(*) AS n FROM audit WHERE request_id = ?').get(out.request_id) as { n: number }).n === 0 ? true : undefined), 30_000, 1000)
+    check(!!gone, `the gateway deleted this request's bodies as soon as its only auditor had read them (not after the ${cfg.gateway.auditRetentionSec / 60}-minute limit)`)
     // withholding check: each miner's own signed log vs the receipts the gateway published
     const logs = await until(async () => {
       const s = readStatus()

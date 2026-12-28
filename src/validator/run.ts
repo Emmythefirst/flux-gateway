@@ -53,7 +53,9 @@ const WINDOW = 500
 const WITHHOLD_GRACE_MS = 15_000
 const MAX_FANOUT_CHANGES = 2 // a config change or two; more is choosing k per request (also: beacon chains dropped)
 const MINER_COPY_DELAY_MS = 3_000      // let the receipt and the miner's copy both settle
-const MINER_COPY_MAX_AGE_MS = 300_000  // miners keep copies 10 min; stay well inside that
+const MINER_COPY_MAX_AGE_MS = 240_000  // miners keep unread copies 5 min; stay inside that
+const FRESH_MS = 60_000                // only judge receipts first seen within this long of their ts: bodies and
+                                       // copies of older ones may be gone by design (deleted once audited)
 const MAX_BEACON_GAPS = 3    // a crash can burn an index; skipping on purpose burns many
 const myHiddenIds = new Set<string>() // our own hidden-test requests, never counted as gateway calls
 const hidden = new Map<string, ScoreTally>()   // our direct hidden tests (a miner can see they come from a validator)
@@ -76,6 +78,8 @@ class Gateway {
   published: Pick<Receipt, 'request_id' | 'miner_hotkey' | 'request_sha256'>[] = []
   audited = new Set<string>()
   minerChecked = new Set<string>()       // requests re-checked from the miners' own copies
+  seenAt = new Map<string, number>()     // request id -> when this validator first saw its receipts
+  auditorAt = 0                          // when we last told it we audit it (it then keeps bodies until we've read them)
   minerCheckedCount = 0
   held = new Map<string, { text: string; until: number }>() // proven misbehaviour, held for distrustHoldSec
   withheldCopies = new Set<string>()     // `${request_id}:${miner}` receipts whose miner couldn't show its answer
@@ -188,6 +192,12 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     if (info?.gateway_hotkey) g.hotkey = info.gateway_hotkey
     if (typeof info?.audit_rate === 'number') g.auditRate = info.audit_rate
   }
+  // tell the gateway we audit it, so it keeps sampled bodies until we've read them (then deletes them)
+  if (g.hotkey && Date.now() - g.auditorAt > 10 * 60_000) {
+    const target = '/v1/auditor'
+    const ok = await fetch(g.url + target, { headers: btSign(me, { method: 'GET', target, body: new Uint8Array(), receiver: g.hotkey }) }).then(r => r.ok).catch(() => false)
+    if (ok) g.auditorAt = Date.now()
+  }
   const status: any = { url: g.url, hotkey: g.hotkey || null }
   if (!g.hotkey) return { ...status, trusted: false, reason: 'gateway unreachable' }
   const trust = await trustedServiceHotkey(api, netuid, g.hotkey)
@@ -210,6 +220,7 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
         if (bad) { g.rejected++; failAudit(g, r.request_id, bad); continue }
         g.canaries.push(r); g.canaries.splice(0, Math.max(0, g.canaries.length - 2000))
       }
+      g.seenAt.set(r.request_id, g.seenAt.get(r.request_id) ?? Date.now())
       g.window.push(r); g.all.push(r)
       g.published.push({ request_id: r.request_id, miner_hotkey: r.miner_hotkey, request_sha256: r.request_sha256 })
     }
@@ -225,6 +236,7 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
   const final = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber()
   for (const [id, rs] of byReq) {
     if (g.audited.has(id) || !(rs[0].paid || rs[0].canary_seed != null)) continue // customer-paid requests and canaries
+    if ((g.seenAt.get(id) ?? 0) - Date.parse(rs[0].ts) > FRESH_MS) { g.audited.add(id); continue } // seen late: not ours to judge
     const block = rs[0].block
     if (!Number.isInteger(block) || rs.some(r => r.block !== block)) { g.audited.add(id); fail(id, 'receipts name no block or different blocks'); continue }
     if (block + timing.delayBlocks > final) continue // not decided yet
@@ -243,6 +255,7 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
   const due: [string, Receipt[]][] = []
   for (const [id, rs] of byReq) {
     if (g.minerChecked.has(id)) continue
+    if ((g.seenAt.get(id) ?? 0) - Date.parse(rs[0].ts) > FRESH_MS) { g.minerChecked.add(id); continue } // seen late
     const age = Date.now() - Date.parse(rs[0].ts)
     if (age < MINER_COPY_DELAY_MS || age > MINER_COPY_MAX_AGE_MS) continue // paid or not: refusing a good answer is a lie too
     due.push([id, rs])

@@ -285,14 +285,18 @@ access to the miners and the gateway.
 - **Wrong answers served under a consensus checker.** A customer can prove a wrong answer was called
   right only when the checker judges one answer at a time. Under a consensus checker, that lie is left
   to the sampled audit, the miners' copies (if every miner shows its copy) and mystery shopping.
-- **Customer data held.** Checking answers means someone keeps them for a while:
-  - the gateway keeps the sampled share of request and response bodies for 10 minutes
-    (`gateway.auditRetentionSec`; 0 keeps none, and then every sampled audit fails), and deletes the rest
-    within seconds;
-  - each miner keeps its own requests and answers for 10 minutes, readable only by permitted validators.
+- **Customer data, held only until it's checked.** Checking answers means someone sees them, briefly:
+  - **the gateway** keeps the sampled share of request and response bodies only until every validator
+    that audits it has read them. Validators say so with a signed `GET /v1/auditor`. The bodies are then
+    deleted, seconds after the sample is decided, and the rest are deleted as soon as the sample is
+    decided. Anything unread goes after 5 minutes (`gateway.auditRetentionSec`);
+  - **each miner** keeps its own requests and answers only until every validator reading its log has
+    fetched them, else 5 minutes, readable only by permitted validators.
 
-  Validators read these within seconds and store none of them. The dashboard's latest run is held in the
-  gateway's memory only.
+  Validators store none of it. To make early deletion safe, a validator judges only receipts it saw
+  within a minute of their time, because the bodies of older ones may be gone by design. The dashboard's
+  latest run is held in the gateway's memory only. `flux demo` checks that the request's bodies are gone
+  right after the validator's audit.
 - **Timing on testnet: measured, not yet run end to end.** A read-only probe of the public testnet
   (`npx tsx scripts/testnet-timing.ts`, no keys or TAO) found blocks every 11.996 to 12.004 s, finality 2
   to 3 blocks behind, and block bodies 100,000 blocks back still readable. With those numbers an honest

@@ -5,7 +5,9 @@
 //   POST /v1/tokens      buy tokens: { kind, blinded: [hex] }, paid from the caller's account; returns blind signatures
 //   GET  /v1/balance     customer credit
 //   GET  /v1/receipts    signed receipts (hashes only), public, for validators and auditors
-//   GET  /v1/audit/:id   raw bodies for one request, btauth/1-signed by a permitted validator only
+//   GET  /v1/audit/:id   raw bodies for one request, btauth/1-signed by a permitted validator only; deleted
+//                        once every active auditor has read them
+//   GET  /v1/auditor     a permitted validator says it audits this gateway (btauth/1)
 //   GET  /v1/info        netuid, gateway hotkey, billing address, price, miners
 //   Subnet-service standard (docs/guides/services.mdx): customers may instead pay with gamma spent at
 //   this hotkey on chain and sign requests with btauth/1 (no API key needed):
@@ -124,6 +126,11 @@ function revealFor(contentSha: string): Promise<BeaconReveal> {
   }
   return new Promise(give => { const me = { contentSha, give }; partner = me; setTimeout(() => { if (partner === me) { partner = null; give(reveal()) } }, 300) })
 }
+// validators that audit us: sampled bodies are deleted as soon as all of them have read them (else at expiry)
+const auditors = new Map<string, number>(), auditReads = new Map<string, Set<string>>()
+const noteAuditor = (hk: string) => auditors.set(hk, Date.now())
+const activeAuditors = () => { for (const [hk, at] of auditors) if (Date.now() - at > 60 * 60_000) auditors.delete(hk); return [...auditors.keys()] }
+setInterval(() => { for (const id of auditReads.keys()) if (!db.prepare('SELECT 1 FROM audit WHERE request_id = ?').get(id)) auditReads.delete(id) }, 60_000).unref()
 let latestRun: LatestRun | null = null // the dashboard's latest answered run, in memory only (never on disk)
 
 // ---- payments: test-TAO deposits and gamma spent at this service, from finalized blocks ----
@@ -328,16 +335,28 @@ createServer(async (req, res) => {
       const rows = db.prepare('SELECT seq, json FROM receipts WHERE seq > ? ORDER BY seq LIMIT ?').all(after, limit) as { seq: number; json: string }[]
       return send(res, 200, { receipts: rows.map(r => JSON.parse(r.json)), next: rows.at(-1)?.seq ?? after })
     }
+    if (req.method === 'GET' && url.pathname === '/v1/auditor') {
+      const permitted = new Set(neurons.filter(n => n.permit).map(n => n.hotkey))
+      let who: string
+      try { who = btVerify(req.headers, new Uint8Array(), { method: 'GET', target: req.url!, self: gateway.address, trustedScheme: hk => (permitted.has(hk) ? 'sr25519' : undefined), nonceStore: auditNonces }) }
+      catch (e) { return send(res, e instanceof AuthError ? 401 : 400, { error: (e as Error).message }) }
+      noteAuditor(who)
+      return send(res, 200, { auditor: who, keep_until_read: true, retention_sec: cfg.gateway.auditRetentionSec })
+    }
     if (req.method === 'GET' && url.pathname.startsWith('/v1/audit/')) {
       // permitted validators (in 'validator' role this includes our own hotkey: the operator audits itself)
       const permitted = new Set(neurons.filter(n => n.permit).map(n => n.hotkey))
       let who: string
       try { who = btVerify(req.headers, new Uint8Array(), { method: 'GET', target: req.url!, self: gateway.address, trustedScheme: hk => (permitted.has(hk) ? 'sr25519' : undefined), nonceStore: auditNonces }) }
       catch (e) { return send(res, e instanceof AuthError ? 401 : 400, { error: (e as Error).message }) }
+      noteAuditor(who)
       const id = decodeURIComponent(url.pathname.slice('/v1/audit/'.length))
       const rows = db.prepare('SELECT miner_hotkey, body FROM audit WHERE request_id = ? AND expires_at >= ?').all(id, Math.floor(Date.now() / 1000)) as { miner_hotkey: string; body: string }[]
       if (!rows.length) return send(res, 404, { error: 'not_found_or_expired' })
-      console.log(`audit ${id} served to validator ${who.slice(0, 8)}…`)
+      const reads = auditReads.get(id) ?? new Set<string>(); reads.add(who); auditReads.set(id, reads)
+      const waiting = activeAuditors().filter(a => !reads.has(a))
+      if (waiting.length === 0) { db.prepare('DELETE FROM audit WHERE request_id = ?').run(id); auditReads.delete(id) }
+      console.log(`audit ${id} served to validator ${who.slice(0, 8)}…${waiting.length ? ` (kept for ${waiting.length} more auditor(s))` : '; bodies deleted (every active auditor has read them)'}`)
       return send(res, 200, { request_id: id, request_body: rows.find(r => r.miner_hotkey === '')?.body, responses: Object.fromEntries(rows.filter(r => r.miner_hotkey).map(r => [r.miner_hotkey, r.body])) })
     }
     if (req.method === 'GET' && url.pathname === '/v1/dashboard') return send(res, 200, await snapshot())
