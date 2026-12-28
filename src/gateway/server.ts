@@ -1,5 +1,8 @@
 // Flux gateway.
-//   POST /v1/extract     customer request (Authorization: Bearer <api key>, optional Idempotency-Key)
+//   POST /v1/extract     customer request (Authorization: Bearer <api key>, optional Idempotency-Key),
+//                        or Authorization: Token <t>.<sig>, a prepaid token (core/blind.ts)
+//   GET  /v1/tokens/keys the public keys tokens are signed with, and prices
+//   POST /v1/tokens      buy tokens: { kind, blinded: [hex] }, paid from the caller's account; returns blind signatures
 //   GET  /v1/balance     customer credit
 //   GET  /v1/receipts    signed receipts (hashes only), public, for validators and auditors
 //   GET  /v1/audit/:id   raw bodies for one request, btauth/1-signed by a permitted validator only
@@ -29,6 +32,7 @@ import { assignMiners, assignmentSeed, contentSha256 } from '../core/assignment.
 import { BeaconChain, type BeaconReveal } from '../core/beacon.ts'
 import { reliabilityAt, requestBody } from '../core/reliability.ts'
 import { canaryRealism, type Realism } from '../core/realism.ts'
+import { generateKey, keyToJson, keyFromJson, publicOf, signBlinded, verifyToken, parseTokenHeader, fromHex } from '../core/blind.ts'
 
 const cfg = loadConfig()
 if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
@@ -127,6 +131,38 @@ await watchPayments(api, db, { billingAddress: billing.address, serviceHotkey: g
   console.log(kind === 'tao' ? `credited deposit ${raoToTao(amt)} TAO from ${who.slice(0, 8)}…` : `credited ${amt / 1e9} gamma spent at this service by hotkey ${who.slice(0, 8)}…`))
 const priceFor = (account: string) => (isGammaAccount(account) ? cfg.gateway.priceGamma : cfg.gateway.priceRao)
 const charged = (account: string, units: number) => (isGammaAccount(account) ? { charged_gamma: String(units / 1e9), charged_usd: (units / 1e9).toFixed(2) } : { charged_tao: raoToTao(units) })
+
+// ---- prepaid tokens: blind-signed, so a request paid with one can't be linked to who bought it ----
+const tokenKeys = Object.fromEntries((['transfer', 'gamma'] as const).map(kind => {
+  const saved = kvGet(db, `token.key.${kind}`)
+  const k = saved ? keyFromJson(saved) : generateKey()
+  if (!saved) kvSet(db, `token.key.${kind}`, keyToJson(k))
+  return [kind, k]
+})) as Record<'transfer' | 'gamma', ReturnType<typeof generateKey>>
+const tokensInFlight = new Set<string>()
+
+/** Who pays for one request: an account (API key or gamma hotkey), or a prepaid token. */
+interface Payer { keyId: string; payment: 'gamma' | 'transfer'; price: number; reserve(): boolean; settle(): void; refund(): void; short(): object; charged(paid: boolean): object }
+function accountPayer(key: ApiKeyRow): Payer {
+  const a = key.customer_address, price = priceFor(a)
+  return {
+    keyId: key.id, payment: isGammaAccount(a) ? 'gamma' : 'transfer', price,
+    reserve: () => reserve(db, a, price), settle: () => settle(db, a, price), refund: () => refund(db, a, price),
+    short: () => (isGammaAccount(a) ? { error: 'insufficient_balance', spend_gamma_at: gateway.address, netuid, price_gamma: String(price / 1e9) } : { error: 'insufficient_balance', deposit_to: billing.address, price_tao: raoToTao(price) }),
+    charged: paid => charged(a, paid ? price : 0),
+  }
+}
+function tokenPayer(kind: 'gamma' | 'transfer', t: string): Payer {
+  const h = sha256Hex(t), price = kind === 'gamma' ? cfg.gateway.priceGamma : cfg.gateway.priceRao
+  return {
+    keyId: `token:${kind}`, payment: kind, price,
+    reserve: () => { if (tokensInFlight.has(h) || db.prepare('SELECT 1 FROM spent_tokens WHERE t_hash = ?').get(h)) return false; tokensInFlight.add(h); return true },
+    settle: () => { db.prepare('INSERT INTO spent_tokens (t_hash, at) VALUES (?, ?)').run(h, Date.now()); tokensInFlight.delete(h) },
+    refund: () => { tokensInFlight.delete(h) }, // no passing answer: the token isn't used up
+    short: () => ({ error: 'token_already_spent' }),
+    charged: paid => ({ paid_with: 'token', token_spent: paid }),
+  }
+}
 
 // ---- rate limit: token bucket per API key ----
 const buckets = new Map<string, { tokens: number; at: number }>()
@@ -233,10 +269,10 @@ if (checker.canary && cfg.gateway.canaryEverySec > 0) {
 }
 
 // ---- the core loop for one customer request ----
-async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?: string): Promise<{ status: number; body: unknown }> {
+async function handleExtract(payer: Payer, request: { text: string }, idemKey?: string): Promise<{ status: number; body: unknown }> {
   if (miners().length === 0) return { status: 503, body: { error: 'no_miners' } }
-  const price = priceFor(key.customer_address)
-  if (!reserve(db, key.customer_address, price)) return { status: 402, body: isGammaAccount(key.customer_address) ? { error: 'insufficient_balance', spend_gamma_at: gateway.address, netuid, price_gamma: String(price / 1e9) } : { error: 'insufficient_balance', deposit_to: billing.address, price_tao: raoToTao(price) } }
+  const price = payer.price
+  if (!payer.reserve()) return { status: 402, body: payer.short() }
   if (checker.canary && cfg.gateway.canaryEverySec > 0) remember(recentCustomer, request.text)
   const d = await dispatch(request.text)
   const { requestId, body, results } = d
@@ -251,12 +287,12 @@ async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?
   if (fault?.[1] === 'inflate') for (const r of answered) if (r.miner.hotkey === fault[2] && !r.check.pass) r.check = { pass: true, score: 1, reason: 'all checks passed' }
   const winner = results.filter(r => r.check.pass).sort((a, b) => b.check.score - a.check.score || a.latency - b.latency)[0]
   const paid = !!winner
-  if (paid) settle(db, key.customer_address, price); else refund(db, key.customer_address, price)
-  const receipts = store(d, ts, { winner, paid, payment: isGammaAccount(key.customer_address) ? 'gamma' : 'transfer', canarySeed: null }, x =>
-    x.prepare('INSERT INTO requests (request_id, key_id, idempotency_key, status, charged_rao, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, key.id, idemKey ?? null, paid ? 'answered' : 'no_passing_answer', paid ? price : 0, ts))
+  if (paid) payer.settle(); else payer.refund()
+  const receipts = store(d, ts, { winner, paid, payment: payer.payment, canarySeed: null }, x =>
+    x.prepare('INSERT INTO requests (request_id, key_id, idempotency_key, status, charged_rao, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, payer.keyId, idemKey ?? null, paid ? 'answered' : 'no_passing_answer', paid ? price : 0, ts))
   if (paid) latestRun = { requestId, request: body.toString('utf8'), responses: new Map(results.filter(r => r.raw).map(r => [r.miner.hotkey, r.raw!.toString('utf8')])) }
-  if (!paid) return { status: 502, body: { error: 'no_passing_answer', request_id: requestId, ...charged(key.customer_address, 0), reasons: results.map(r => ({ miner_uid: r.miner.uid, reason: r.check.reason })), receipts } }
-  return { status: 200, body: { request_id: requestId, result: winner.answer, miner_hotkey: winner.miner.hotkey, miner_uid: winner.miner.uid, score: winner.check.score, ...charged(key.customer_address, price), receipts } }
+  if (!paid) return { status: 502, body: { error: 'no_passing_answer', request_id: requestId, ...payer.charged(false), reasons: results.map(r => ({ miner_uid: r.miner.uid, reason: r.check.reason })), receipts } }
+  return { status: 200, body: { request_id: requestId, result: winner.answer, miner_hotkey: winner.miner.hotkey, miner_uid: winner.miner.uid, score: winner.check.score, ...payer.charged(true), receipts } }
 }
 setInterval(() => db.prepare('DELETE FROM audit WHERE expires_at < ?').run(Math.floor(Date.now() / 1000)), 60_000).unref()
 
@@ -316,8 +352,20 @@ createServer(async (req, res) => {
       if (!/^[1-9A-HJ-NP-Za-km-z]{46,48}$/.test(hk)) return send(res, 400, { error: 'hotkey must be an ss58 address' })
       return send(res, 200, gammaBalanceDoc(db, hk))
     }
-    // who is calling: an API key, or a hotkey signing with btauth/1 (paid from its gamma)
+    if (req.method === 'GET' && url.pathname === '/v1/tokens/keys') return send(res, 200, { transfer: publicOf(tokenKeys.transfer), gamma: publicOf(tokenKeys.gamma), price_tao: raoToTao(cfg.gateway.priceRao), price_gamma: String(cfg.gateway.priceGamma / 1e9) })
+    // who is calling: an API key, a hotkey signing with btauth/1 (paid from its gamma), or a prepaid token
     const rawBody = req.method === 'POST' ? await readBody(req) : Buffer.alloc(0)
+    const token = parseTokenHeader(req.headers.authorization)
+    if (token && req.method === 'POST' && url.pathname === '/v1/extract') {
+      const kind = (['transfer', 'gamma'] as const).find(k => verifyToken(tokenKeys[k], token.t, token.s))
+      if (!kind) return send(res, 401, { error: 'invalid_token' })
+      if (!allow(`token:${sha256Hex(token.t)}`)) return send(res, 429, { error: 'rate_limited' })
+      let payload: any
+      try { payload = JSON.parse(rawBody.toString('utf8')) } catch { return send(res, 400, { error: 'invalid_json' }) }
+      if (typeof payload?.text !== 'string' || !payload.text.trim() || payload.text.length > 32_000) return send(res, 400, { error: 'text must be a non-empty string up to 32000 chars' })
+      const r = await handleExtract(tokenPayer(kind, token.t), { text: payload.text })
+      return send(res, r.status, r.body)
+    }
     let key = apiKey(req)
     if (!key && hasBtauth(req) && url.pathname.startsWith('/v1/')) {
       let hk: string
@@ -335,6 +383,20 @@ createServer(async (req, res) => {
       const b = balance(db, key!.customer_address)
       return send(res, 200, { customer_address: key!.customer_address, remaining_tao: raoToTao(b.credit_rao), spent_tao: raoToTao(b.spent_rao), deposit_to: billing.address })
     }
+    if (req.method === 'POST' && url.pathname === '/v1/tokens') {
+      // sell tokens: charged now from the account, signed blinded (we never see the tokens we sign)
+      let blinded: bigint[], asked: unknown
+      try { const p = JSON.parse(rawBody.toString('utf8')); asked = p?.kind; if (!Array.isArray(p?.blinded) || p.blinded.length < 1 || p.blinded.length > 100) throw 0; blinded = p.blinded.map((x: unknown) => { if (typeof x !== 'string' || !/^[0-9a-f]{1,1024}$/.test(x)) throw 0; return fromHex(x) }) }
+      catch { return send(res, 400, { error: 'body must be { kind, blinded: [hex, ...] } with 1 to 100 values' }) }
+      const payer = accountPayer(key!), kind = payer.payment, k = tokenKeys[kind]
+      if (asked !== kind) return send(res, 409, { error: 'wrong_kind', kind, detail: `this account pays with ${kind}: blind under the ${kind} key` }) // before charging
+      if (blinded.some(b => b <= 0n || b >= k.n)) return send(res, 400, { error: 'blinded value out of range' })
+      const total = payer.price * blinded.length
+      if (!reserve(db, key!.customer_address, total)) return send(res, 402, payer.short())
+      settle(db, key!.customer_address, total)
+      console.log(`sold ${blinded.length} ${kind} token(s) to ${key!.id}`)
+      return send(res, 200, { kind, signatures: blinded.map(b => signBlinded(k, b).toString(16)), key: publicOf(k) })
+    }
     if (req.method === 'POST' && url.pathname === '/v1/extract') {
       if (!allow(key!.id)) return send(res, 429, { error: 'rate_limited' })
       let payload: any
@@ -344,13 +406,13 @@ createServer(async (req, res) => {
       if (ik) {
         const k = `${key!.id}:${ik}`, prior = idem.get(k)
         if (prior) { const r = await prior.result; return send(res, r.status, { ...(r.body as object), replayed: true }) }
-        const result = handleExtract(key!, { text: payload.text }, ik)
+        const result = handleExtract(accountPayer(key!), { text: payload.text }, ik)
         idem.set(k, { at: Date.now(), result })
         result.catch(() => idem.delete(k))
         const r = await result
         return send(res, r.status, r.body)
       }
-      const r = await handleExtract(key!, { text: payload.text })
+      const r = await handleExtract(accountPayer(key!), { text: payload.text })
       return send(res, r.status, r.body)
     }
     send(res, 404, { error: 'not_found' })

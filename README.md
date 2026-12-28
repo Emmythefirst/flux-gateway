@@ -32,7 +32,7 @@ npm run flux -- demo --hosted         # Flux as a validator's service on a subne
 npm run flux -- demo --multi          # five gateways: starving a miner, faking failures, deleting audit data, lying about scores; all caught
 npm run flux -- demo --sampling       # four miners, two per request, picked by the payload and a beacon; a steering gateway is caught
 npm run flux -- demo --consensus      # free text judged by consensus: canaries beat a wrong majority; a gateway leaking them is caught
-npm test                              # 119 unit tests, including parity with the official Python SDK
+npm test                              # 126 unit tests, including parity with the official Python SDK
 ```
 
 Ports used: 9944/9945 (chain), 8080 (gateway and dashboard), 8091/8092 (miners), and for `--multi`,
@@ -46,7 +46,8 @@ local chain container, keeps its state in `.flux/demo/`, and exits non-zero if a
 
 1. A customer calls the gateway: with an API key (paying with test TAO deposited on chain), or by
    signing with a hotkey that spent **gamma** at Flux (Bittensor's subnet-service standard, so
-   `btcli service call` works with no Flux-specific client).
+   `btcli service call` works with no Flux-specific client). Customers can also prepay with blind-signed
+   tokens, so the gateway can't link a request to the account that paid for it.
 2. The gateway sends the request to every miner (or, on a large subnet, to `k` miners picked by the
    payload and a hash-chain beacon the gateway committed to, not by the gateway), signed with btauth/1.
 3. The subnet owner's checker, `check(request, response) -> { pass, score, reason }`, scores each

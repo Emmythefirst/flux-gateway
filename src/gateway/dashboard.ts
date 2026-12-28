@@ -69,7 +69,7 @@ async function build(ctx: DashboardContext) {
   const { db, api, netuid } = ctx
   const q = st(api)
   const unitOf = (keyId: string): 'gamma' | 'tao' => {
-    if (keyId.startsWith('hk:')) return 'gamma'
+    if (keyId.startsWith('hk:') || keyId === 'token:gamma') return 'gamma'
     const row = db.prepare('SELECT customer_address FROM api_keys WHERE id = ?').get(keyId) as { customer_address: string } | undefined
     return row?.customer_address.startsWith('gamma:') ? 'gamma' : 'tao'
   }

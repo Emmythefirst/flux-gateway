@@ -189,6 +189,18 @@ the good miner at 0.955 and the bad one at 0.045.
 canaries makes that miner look reliable. So validators also shop: they buy requests whose answer they
 know (the checker's `canary(seed)`) from each gateway, as an ordinary customer with an ordinary API key
 (`validator.mystery`). Neither the gateway nor the miners can tell those requests from real traffic.
+
+The shopper pays with **prepaid tokens**, which customers can use too (`src/client/tokens.ts`):
+- **Buying:** a customer pays for a batch of tokens from its account. The gateway signs them *blinded*
+  (RSA blind signatures, as in RFC 9474), so it never sees the tokens it signed.
+- **Spending:** each token pays for one request, `Authorization: Token <t>.<sig>`. The gateway checks
+  its own signature but can't tell which purchase a token came from. A request with no passing answer
+  doesn't use up its token.
+
+So the gateway learns that the shopper's account bought ten tokens, not which requests they paid for.
+In `flux demo --consensus`, gateway A's records show every token-paid request and none under the
+shopper's account. One key per payment kind keeps payment weighting intact: a token proves whether
+transfer or gamma backs it.
 - **How right the returned answer is** goes into the same record as the validator's hidden tests,
   which every gateway's receipts must agree with.
 - **The gateway's verdict on the answer** must be the checker's verdict, and its receipts must
@@ -245,9 +257,10 @@ access to the miners and the gateway.
   a checker's `canary(seed)` must draw from the same kind of requests customers send. The gateway
   measures this continuously (`canary_realism` at `/v1/info`, see
   [writing-checkers.md](writing-checkers.md)), but a simple classifier failing to tell them apart doesn't
-  prove that a determined miner can't. A mystery shopper
-  must also be a customer the gateway can't single out: on a real network, the account that pays should
-  not be traceable to the validator on chain.
+  prove that a determined miner can't. Tokens hide which requests
+  a shopper paid for, but only among other token users. A gateway with few of them, or one that spots a
+  purchase followed closely by the requests, can still guess. The account that buys the tokens is
+  visible to the gateway, and on chain its funding can be traced, so it shouldn't be the validator's own.
 - **Lies with no payout.** A lie that earns nobody weight can't be caught from copies. One example is
   calling a colluding miner's wrong answer right while it keeps quiet: its receipt is excluded, but the
   customer may still have been served that wrong answer. Such a lie is caught by the sampled audit

@@ -30,6 +30,7 @@ import { checkerFor } from '../checker/registry.ts'
 import { reliabilityAt, requestBody } from '../core/reliability.ts'
 import { recheck } from '../core/recheck.ts'
 import { judgeMystery } from '../core/mystery.ts'
+import { buyTokens, type Token } from '../client/tokens.ts'
 
 const cfg = loadConfig()
 if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
@@ -80,7 +81,8 @@ class Gateway {
   disagreements = 0                      // failed audits: wrong verdicts, missing bodies, backdated blocks
   auditFailures: { request_id: string; why: string }[] = []
   canaries: Receipt[] = []               // its canary receipts: each miner's vote weight comes from these
-  mystery = { sent: 0, answered: 0, truthSum: 0, lastAt: 0 } // our own known-answer purchases from it
+  mystery = { sent: 0, answered: 0, truthSum: 0, lastAt: 0, withTokens: 0 } // our own known-answer purchases from it
+  tokens: Token[] = []                   // prepaid, blind-signed: the gateway can't link them to our account
   rejected = 0
   withholding = new WithholdingTracker()
   coverage = new CoverageTracker()
@@ -363,10 +365,16 @@ async function tick() {
     if (!key || !g.hotkey || !checker.canary || Date.now() - g.mystery.lastAt < cfg.validator.mystery!.everySec * 1000) continue
     g.mystery.lastAt = Date.now()
     const canary = checker.canary(Math.floor(Math.random() * 2 ** 31))
-    const res = await fetch(`${g.url}/v1/extract`, { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(canary.request), signal: AbortSignal.timeout(3 * cfg.gateway.minerTimeoutMs) })
+    // pay with a prepaid token when the gateway sells them (bought in batches, so a purchase and the requests
+    // it pays for can't be paired up); else with the API key like any other customer
+    if (!g.tokens.length) g.tokens = await buyTokens(g.url, key, 10).catch(e => { log(`[${g.url}] tokens not bought: ${e.message}`); return [] })
+    const token = g.tokens.shift()
+    const res = await fetch(`${g.url}/v1/extract`, { method: 'POST', headers: { authorization: token ? token.header : `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(canary.request), signal: AbortSignal.timeout(3 * cfg.gateway.minerTimeoutMs) })
       .then(async r => ({ status: r.status, body: await r.json() })).catch(() => null)
+    if (token && res?.status === 502) g.tokens.push(token) // no passing answer: the token wasn't used up
     if (!res || res.status === 402 || res.status === 401) { log(`[${g.url}] mystery request not bought (${res ? `HTTP ${res.status}` : 'unreachable'})`); continue }
     g.mystery.sent++
+    if (token) g.mystery.withTokens++
     const m = await judgeMystery(checker, canary, res, g.hotkey, thisChain)
     if (m.miner !== undefined && m.truth !== undefined) {
       g.mystery.answered++; g.mystery.truthSum += m.truth

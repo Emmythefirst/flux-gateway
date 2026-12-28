@@ -7,6 +7,8 @@
 //              are canaries. The three answer those right, look reliable, and win everything else.
 // The validator buys known-answer requests from both like a customer (mystery shopping), re-checks the
 // consensus verdicts with the weights rebuilt from the canary receipts, drops B, and rewards from A.
+// Customers and the validator's shopper pay with prepaid blind-signed tokens, so the gateways can't tell
+// the validator's purchases from anyone else's.
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, createWriteStream } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
@@ -20,6 +22,7 @@ import { reliabilityAt } from '../core/reliability.ts'
 import { runChecker } from '../checker/types.ts'
 import { consensusChecker, canarySentence, similarity } from '../examples/consensus/checker.ts'
 import { createApiKey } from '../gateway/billing.ts'
+import { buyTokens, type Token } from '../client/tokens.ts'
 import { ensureLocalChain, bootstrapLocal } from './bootstrap.ts'
 import { startServices, type Stack } from './stack.ts'
 
@@ -85,7 +88,8 @@ export async function demoConsensus(): Promise<boolean> {
     // the validator shops at both gateways like any customer
     const shopper = keyFromUri('//FluxMysteryShopper'), customer = keyFromUri(cfg.keys.customer)
     await send(api, api.tx.balances.transferKeepAlive(shopper.address, 5n * TAO), alice, 'fund shopper')
-    cfg.validator.mystery = { everySec: 6, keys: { [A]: createApiKey(openDb(dbPath()), shopper.address).key, [B]: createApiKey(openDb(dbB), shopper.address).key } }
+    const shopperKeyA = createApiKey(openDb(dbPath()), shopper.address)
+    cfg.validator.mystery = { everySec: 6, keys: { [A]: shopperKeyA.key, [B]: createApiKey(openDb(dbB), shopper.address).key } }
     saveConfig(cfg)
     writeFileSync(join(homeB, 'config.json'), JSON.stringify({ ...cfg, keys: { ...cfg.keys, validatorCold: '//FluxValidator2', validatorHot: '//FluxValidator2/hot', billing: '//FluxGatewayBilling2' }, service: { role: 'validator' }, gateway: { ...cfg.gateway, port: 8081, publicUrl: B }, validator: { ...cfg.validator, gateways: [B] } }, null, 2))
 
@@ -126,9 +130,11 @@ export async function demoConsensus(): Promise<boolean> {
     // only now can the validator's shopper pay (before a canary record exists, nothing outweighs the majority)
     await send(api, api.tx.utility.batchAll([infoA, infoB].map(i => api!.tx.balances.transferKeepAlive(i.billing_address, 2n * TAO))), shopper, 'shopper deposits')
     await sleep(10_000)
-    const ask = async (url: string, key: string) => {
+    // the customer pays with prepaid tokens, like the validator's shopper does
+    const tokens = new Map<string, Token[]>([[A, await buyTokens(A, keyA, 10)], [B, await buyTokens(B, keyB, 10)]])
+    const ask = async (url: string, _key: string) => {
       const sentence = canarySentence(Math.floor(Math.random() * 2 ** 31))
-      const r = await fetch(`${url}/v1/extract`, { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify({ text: `Summarise: ${sentence}` }) })
+      const r = await fetch(`${url}/v1/extract`, { method: 'POST', headers: { authorization: tokens.get(url)!.shift()!.header, 'content-type': 'application/json' }, body: JSON.stringify({ text: `Summarise: ${sentence}` }) })
       return { sentence, status: r.status, body: (await r.json()) as any }
     }
 
@@ -137,7 +143,7 @@ export async function demoConsensus(): Promise<boolean> {
     const recA = await canaryReceipts(A)
     check(record(recA, honest) > 0.8 && record(recA, colluders) < 0.2, `A's canary record: honest miners ${pct(record(recA, honest))}, colluding miners ${pct(record(recA, colluders))}: that's each one's vote weight`)
     const a1 = await ask(A, keyA)
-    check(a1.status === 200 && honest.includes(a1.body.miner_hotkey) && similarity(a1.body.result?.text ?? '', a1.sentence) === 1, `customer request via A: answered by honest UID ${a1.body.miner_uid} ("${a1.body.result?.text}"), charged ${a1.body.charged_tao} TAO`)
+    check(a1.status === 200 && honest.includes(a1.body.miner_hotkey) && similarity(a1.body.result?.text ?? '', a1.sentence) === 1 && a1.body.token_spent === true, `customer request via A, paid with a prepaid token: answered by honest UID ${a1.body.miner_uid} ("${a1.body.result?.text}")`)
     const rows = openDb(dbPath()).prepare('SELECT miner_hotkey, body FROM audit WHERE request_id = ?').all(a1.body.request_id) as { miner_hotkey: string; body: string }[]
     const rs: Receipt[] = a1.body.receipts ?? []
     const answered = rs.filter(r => r.status === 'ok')
@@ -152,7 +158,7 @@ export async function demoConsensus(): Promise<boolean> {
     const recB = await canaryReceipts(B)
     check(record(recB, colluders) > 0.8, `B's canary record: colluding miners ${pct(record(recB, colluders))}, honest ${pct(record(recB, honest))}: told which requests were tests, the colluders answered those right`)
     const b1 = await ask(B, keyB)
-    check(b1.status === 200 && colluders.includes(b1.body.miner_hotkey) && similarity(b1.body.result?.text ?? '', b1.sentence) < 0.5, `customer request via B: answered by colluding UID ${b1.body.miner_uid} with "${b1.body.result?.text}" (the request was "${b1.sentence}"), and charged ${b1.body.charged_tao} TAO`)
+    check(b1.status === 200 && colluders.includes(b1.body.miner_hotkey) && similarity(b1.body.result?.text ?? '', b1.sentence) < 0.5, `customer request via B: answered by colluding UID ${b1.body.miner_uid} with "${b1.body.result?.text}" (the request was "${b1.sentence}"), and the customer's token was spent`)
     for (let i = 0; i < 3; i++) await ask(B, keyB)
     const paidBlock = await bestBlock(api)
 
@@ -162,6 +168,9 @@ export async function demoConsensus(): Promise<boolean> {
     check(!!caught, `gateway B distrusted: ${caught?.reason ?? gwStatus(B)?.reason ?? 'no verdict'}; the validator's own purchases from B came back ${pct(caught?.mystery?.meanTruth ?? 0)} right`)
     const a = await until(async () => { const x = gwStatus(A); return x?.trusted && x.mystery?.answered >= 2 && x.minerChecked > 0 ? x : undefined }, 90_000)
     check(!!a, `gateway A trusted: ${a?.reason ?? gwStatus(A)?.reason}; the validator rebuilt its vote weights from its canary receipts and re-checked ${a?.minerChecked ?? 0} consensus verdicts (all agree), and its purchases from A came back ${pct(a?.mystery?.meanTruth ?? 0)} right`)
+    const rowsA = openDb(dbPath()).prepare('SELECT key_id, COUNT(*) AS n FROM requests GROUP BY key_id').all() as { key_id: string; n: number }[]
+    const byToken = rowsA.find(r => r.key_id === 'token:transfer')?.n ?? 0, byShopper = rowsA.find(r => r.key_id === shopperKeyA.id)?.n ?? 0
+    check(byShopper === 0 && byToken >= 1 + (a?.mystery?.withTokens ?? 0) && (a?.mystery?.withTokens ?? 0) >= 2, `A's own records: ${byToken} requests paid with tokens and none with the shopper's account. It sold tokens to the customer and to the shopper, but can't tell which of those requests were the validator's ${a?.mystery?.withTokens ?? 0}`)
     const set = await until(async () => {
       const lu = Number(((await q.lastUpdate(netuid)).toJSON() as number[])[vUid] ?? 0)
       const s = status()

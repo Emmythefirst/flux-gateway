@@ -46,6 +46,10 @@ CREATE TABLE IF NOT EXISTS audit (       -- raw bodies kept briefly so validator
   expires_at INTEGER NOT NULL,
   PRIMARY KEY (request_id, miner_hotkey)
 );
+CREATE TABLE IF NOT EXISTS spent_tokens (  -- prepaid tokens already used (sha256 of the token id)
+  t_hash TEXT PRIMARY KEY,
+  at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit_pending (  -- requests whose audit sample isn't decided yet
   request_id TEXT PRIMARY KEY,
   block INTEGER NOT NULL              -- the block the request was handled at (the decision uses block + 2)
