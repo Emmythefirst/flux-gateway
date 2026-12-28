@@ -64,8 +64,11 @@ const miners = () => neurons.filter(n => n.axon && n.hotkey !== gateway.address 
 //   FLUX_FAULT=skip:<miner hotkey>      never send that miner requests (starvation)
 //   FLUX_FAULT=withhold:<miner hotkey>  call it, but publish no receipt for it (withholding)
 //   FLUX_FAULT=fake-timeout:<hotkey>  never call that miner, but sign a "timeout" receipt for it
+//   FLUX_FAULT=drop-bodies            claim to keep bodies for audit, but delete them all once the sample is decided
+const dropBodies = process.env.FLUX_FAULT === 'drop-bodies'
 const fault = /^(skip|withhold|fake-timeout):(\w{46,48})$/.exec(process.env.FLUX_FAULT ?? '')
-if (process.env.FLUX_FAULT && !fault) throw new Error('FLUX_FAULT must be skip:<hotkey>, withhold:<hotkey> or fake-timeout:<hotkey>')
+if (process.env.FLUX_FAULT && !fault && !dropBodies) throw new Error('FLUX_FAULT must be skip:<hotkey>, withhold:<hotkey>, fake-timeout:<hotkey> or drop-bodies')
+if (dropBodies) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will delete every body it should keep for audit !!!`)
 if (fault) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will ${({ skip: 'never call', withhold: 'withhold receipts for', 'fake-timeout': 'sign fake timeout receipts for' } as Record<string, string>)[fault[1]]} miner ${fault[2]} !!!`)
 
 // ---- sampled retention: bodies are kept only for requests a LATER block's hash picks for audit ----
@@ -79,7 +82,7 @@ await api.rpc.chain.subscribeFinalizedHeads(async h => {
   if (deciding) return
   deciding = true
   try {
-    const r = await decidePendingAudits(db, h.number.toNumber(), async n => (await api.rpc.chain.getBlockHash(n)).toHex(), cfg.gateway.auditRate, timing.delayBlocks)
+    const r = await decidePendingAudits(db, h.number.toNumber(), async n => (await api.rpc.chain.getBlockHash(n)).toHex(), dropBodies ? 0 : cfg.gateway.auditRate, timing.delayBlocks)
     if (r.kept + r.deleted) console.log(`audit sample decided: kept bodies of ${r.kept} request(s), deleted ${r.deleted}`)
   } catch (e: any) { console.log(`audit sample: ${e?.message ?? e}`) } finally { deciding = false }
 })

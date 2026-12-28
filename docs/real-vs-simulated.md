@@ -129,7 +129,9 @@ A failed audit distrusts the gateway. An audit fails when:
   the receipt's time. Allowing 10 s locally and 20 s elsewhere means any block the gateway may
   legally name still has its deciding block in the future.
 
-A gateway that keeps less than the validator's own audit rate (`validator.sampleRate`) is distrusted.
+A gateway that keeps less than the validator's own audit rate (`validator.sampleRate`) is distrusted. In
+the multi-gateway demo, gateway D says it keeps every body but deletes them once the sample is
+decided; its first two sampled requests fail their audits and it is dropped.
 
 **A majority that is wrong together.** Consensus checkers pass answers that agree with each other, so
 miners that copy one bad answer would win. Checkers can therefore supply **canaries**: requests

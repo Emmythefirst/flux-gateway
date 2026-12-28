@@ -29,7 +29,7 @@ npm run flux -- demo                  # paid with test TAO and an API key
 npm run flux -- demo --gamma          # paid with gamma by a customer using the official btcli (run `npm run py:setup` once)
 npm run flux -- demo --commit-reveal  # with commit-reveal on, as CI runs it (needs live drand)
 npm run flux -- demo --hosted         # Flux as a validator's service on a subnet another team owns
-npm run flux -- demo --multi          # three gateways: one starves the best miner, one fakes its failures; both caught
+npm run flux -- demo --multi          # four gateways: one starves the best miner, one fakes failures, one deletes audit data; all caught
 npm test                              # 96 unit tests, including parity with the official Python SDK
 ```
 
