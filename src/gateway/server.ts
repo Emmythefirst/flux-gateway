@@ -74,7 +74,7 @@ const miners = () => neurons.filter(n => n.axon && n.hotkey !== gateway.address 
 //   FLUX_FAULT=fake-timeout:<hotkey>  never call that miner, but sign a "timeout" receipt for it
 //   FLUX_FAULT=steer:<hotkey>         always send that miner the request, in place of an assigned one
 //   FLUX_FAULT=misscore:<hotkey>      record that miner's passing answers as failed (a lie against it)
-//   FLUX_FAULT=inflate:<hotkey>       record that miner's failing answers as passing (a lie for it)
+//   FLUX_FAULT=inflate:<hotkey>       record that miner's failing answers as passing, and serve them (a lie for it)
 //   FLUX_FAULT=reorder:<hotkey>       pair up in-flight requests and give them beacon values in whichever
 //                                     order leaves that miner out more often (each assignment stays valid)
 //   FLUX_FAULT=leak-canaries          tell miners which requests are canaries (header x-flux-canary: 1)
@@ -292,7 +292,8 @@ async function handleExtract(payer: Payer, request: { text: string }, idemKey?: 
   answered.forEach((r, i) => { r.check = r.answer === undefined ? { pass: false, score: 0, reason: 'response is not JSON' } : verdicts[i] })
   if (fault?.[1] === 'misscore') for (const r of answered) if (r.miner.hotkey === fault[2] && r.check.pass) r.check = { pass: false, score: 0, reason: 'line items do not add up' }
   if (fault?.[1] === 'inflate') for (const r of answered) if (r.miner.hotkey === fault[2] && !r.check.pass) r.check = { pass: true, score: 1, reason: 'all checks passed' }
-  const winner = results.filter(r => r.check.pass).sort((a, b) => b.check.score - a.check.score || a.latency - b.latency)[0]
+  const winner = results.filter(r => r.check.pass).sort((a, b) => b.check.score - a.check.score || a.latency - b.latency)
+    .sort((a, b) => (fault?.[1] === 'inflate' ? Number(b.miner.hotkey === fault[2]) - Number(a.miner.hotkey === fault[2]) : 0))[0]
   const paid = !!winner
   if (paid) payer.settle(); else payer.refund()
   const receipts = store(d, ts, { winner, paid, payment: payer.payment, canarySeed: null }, x =>
