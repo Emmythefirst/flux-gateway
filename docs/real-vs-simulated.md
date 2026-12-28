@@ -233,8 +233,13 @@ access to the miners and the gateway.
   copies. Lies that favour a colluding miner (it keeps quiet) are caught only by the sampled audit, with
   probability `auditRate` each, so after about `1 / auditRate` such lies on average, or by the hidden
   tests once they add up.
-- **Customer data held.** The sampled share of request and response bodies is kept for up to an hour
-  (`gateway.auditRetentionSec`, or 0 to keep none and fail every audit). The rest is deleted within
-  seconds.
+- **Customer data held.** Checking answers means someone keeps them for a while:
+  - the gateway keeps the sampled share of request and response bodies for 10 minutes
+    (`gateway.auditRetentionSec`; 0 keeps none, and then every sampled audit fails), and deletes the rest
+    within seconds;
+  - each miner keeps its own requests and answers for 10 minutes, readable only by permitted validators.
+
+  Validators read these within seconds and store none of them. The dashboard's latest run is held in the
+  gateway's memory only.
 - **Timing tested on the local chain only.** The timing values for 12-second blocks (3-block delay,
   20 s tolerance) follow from the same rule as the local ones, but have only run on the local chain.
