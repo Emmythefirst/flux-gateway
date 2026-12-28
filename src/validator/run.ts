@@ -31,6 +31,8 @@ import { reliabilityAt, requestBody } from '../core/reliability.ts'
 import { recheck } from '../core/recheck.ts'
 import { judgeMystery } from '../core/mystery.ts'
 import { buyTokens, type Token } from '../client/tokens.ts'
+import { judgeDispute, type Dispute } from '../client/verify.ts'
+import { createServer } from 'node:http'
 
 const cfg = loadConfig()
 if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
@@ -93,6 +95,26 @@ class Gateway {
   constructor(readonly url: string) {}
 }
 const gateways = gatewayUrls.map(u => new Gateway(u))
+
+// ---- customer disputes: a customer proves the answer it was served doesn't get the verdict its receipt
+// claims (src/client/verify.ts). Proven disputes are failed audits of that gateway. ----
+const disputed = new Set<string>()
+if (cfg.validator.disputePort) createServer((req, res) => {
+  const reply = (status: number, body: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+  if (req.method !== 'POST' || req.url !== '/v1/disputes') return reply(404, { error: 'not_found' })
+  const chunks: Buffer[] = []; let n = 0
+  req.on('data', (c: Buffer) => { n += c.length; if (n > 256 * 1024) req.destroy(); else chunks.push(c) })
+  req.on('end', async () => {
+    let d: Dispute
+    try { d = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { return reply(400, { error: 'invalid_json' }) }
+    const g = gateways.find(x => x.hotkey && x.hotkey === d?.receipt?.gateway_hotkey)
+    if (!g) return reply(404, { error: 'not a gateway this validator scores' })
+    const v = await judgeDispute(checker, d, g.hotkey, thisChain)
+    log(`[${g.url}] customer dispute on ${d.receipt.request_id}: ${v.upheld ? 'UPHELD' : 'rejected'} (${v.why})`)
+    if (v.upheld && !disputed.has(d.receipt.request_id)) { disputed.add(d.receipt.request_id); failAudit(g, d.receipt.request_id, 'a customer showed the answer it was served, and its receipt claims a verdict the checker does not give') }
+    reply(v.upheld ? 200 : 422, v)
+  })
+}).listen(cfg.validator.disputePort, '0.0.0.0', () => log(`disputes accepted on :${cfg.validator.disputePort} (POST /v1/disputes)`))
 function failAudit(g: Gateway, id: string, why: string) {
   g.disagreements++; g.auditFailures.push({ request_id: id, why }); g.auditFailures.splice(0, Math.max(0, g.auditFailures.length - 20))
   log(`[${g.url}] audit ${id}: FAILED, ${why}`)

@@ -292,7 +292,8 @@ async function handleExtract(payer: Payer, request: { text: string }, idemKey?: 
     x.prepare('INSERT INTO requests (request_id, key_id, idempotency_key, status, charged_rao, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, payer.keyId, idemKey ?? null, paid ? 'answered' : 'no_passing_answer', paid ? price : 0, ts))
   if (paid) latestRun = { requestId, request: body.toString('utf8'), responses: new Map(results.filter(r => r.raw).map(r => [r.miner.hotkey, r.raw!.toString('utf8')])) }
   if (!paid) return { status: 502, body: { error: 'no_passing_answer', request_id: requestId, ...payer.charged(false), reasons: results.map(r => ({ miner_uid: r.miner.uid, reason: r.check.reason })), receipts } }
-  return { status: 200, body: { request_id: requestId, result: winner.answer, miner_hotkey: winner.miner.hotkey, miner_uid: winner.miner.uid, score: winner.check.score, ...payer.charged(true), receipts } }
+  // result_body: the exact bytes the miner returned, so the customer can check them against the receipt's hash
+  return { status: 200, body: { request_id: requestId, result: winner.answer, result_body: winner.raw!.toString('utf8'), miner_hotkey: winner.miner.hotkey, miner_uid: winner.miner.uid, score: winner.check.score, ...payer.charged(true), receipts } }
 }
 setInterval(() => db.prepare('DELETE FROM audit WHERE expires_at < ?').run(Math.floor(Date.now() / 1000)), 60_000).unref()
 

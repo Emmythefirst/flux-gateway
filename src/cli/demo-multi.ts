@@ -22,6 +22,8 @@ import { openDb } from '../core/db.ts'
 import { verifyReceipt, type Receipt } from '../core/receipts.ts'
 import { weightsFromReceipts, paymentWeightsFor } from '../core/weights.ts'
 import { createApiKey } from '../gateway/billing.ts'
+import { checkServed } from '../client/verify.ts'
+import { invoiceChecker } from '../examples/invoice/checker.ts'
 import { generateInvoice } from '../examples/invoice/invoice.ts'
 import { ensureLocalChain, bootstrapLocal } from './bootstrap.ts'
 import { startServices, type Stack } from './stack.ts'
@@ -159,6 +161,18 @@ export async function demoMulti(): Promise<boolean> {
     const fs = [await post(F, keyF), await post(F, keyF)]
     const fBad = fs.flatMap(r => (r.body.receipts ?? []) as Receipt[]).filter(r => r.miner_uid === badUid)
     check(fBad.length === 2 && fBad.every(r => r.pass && r.score === 1 && r.paid && verifyReceipt(r, infoF.gateway_hotkey, genesis).ok), `via gateway F: 2 paid requests; F's signed receipts say UID ${badUid}'s answers passed with score 1 (they drop a line item)`)
+    // a customer of F who is served the bad answer checks it, and proves it to the validator
+    let dispute: any, servedBad = 0
+    for (let i = 0; i < 10 && !dispute; i++) {
+      const request = generateInvoice(Math.floor(Math.random() * 1e9)).request
+      const r = await fetch(`${F}/v1/extract`, { method: 'POST', headers: { authorization: `Bearer ${keyF}`, 'content-type': 'application/json' }, body: JSON.stringify(request) }).then(async x => ({ status: x.status, body: await x.json() as any }))
+      if (r.status !== 200 || r.body.miner_uid !== badUid) continue
+      servedBad++
+      const c = await checkServed(invoiceChecker, request.text, r.body, infoF.gateway_hotkey, genesis)
+      if (!c.ok && c.dispute) dispute = { ...c.dispute, why: c.why }
+    }
+    const filed = dispute && await fetch(`http://127.0.0.1:${cfg.validator.disputePort}/v1/disputes`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(dispute) }).then(async x => ({ status: x.status, body: await x.json() as any })).catch(() => undefined)
+    check(!!filed && filed.status === 200 && filed.body.upheld === true, `a customer of F was served UID ${badUid}'s answer, checked it against its receipt and the public checker (${dispute?.why ?? 'no dispute'}), and sent the proof to the validator: ${filed ? (filed.body.upheld ? 'upheld' : `rejected: ${filed.body.why}`) : 'not sent'}`)
 
     // ---- 3 ----
     step(3, 'The validator checks each gateway separately')

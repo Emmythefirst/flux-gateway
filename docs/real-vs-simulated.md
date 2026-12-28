@@ -160,6 +160,20 @@ multi-gateway demo, gateway F records the bad miner's wrong answers as passing, 
 its copies. Those receipts earn it nothing, and F's sampled audits fail as well. Checkers that compare
 answers (consensus) need every miner's copy to re-check a request.
 
+**Customers can prove it too.** A lie in a miner's favour still means a customer was served a wrong
+answer. The customer holds the exact bytes: the gateway returns them, and the receipt binds their hash
+and the miner's signature.
+- **Flux's client** (`src/client/verify.ts`, and `flux request`) checks every answer it's served against
+  its receipt and re-runs the owner's public checker.
+- **When the receipt's verdict isn't the checker's,** the client sends the proof to a validator
+  (`POST /v1/disputes`, `validator.disputePort`). The validator verifies it from the receipt alone and
+  fails the gateway's audit.
+- **Fake disputes don't work:** other answer bytes, another request, or a correct verdict are rejected.
+
+In the multi-gateway demo, a customer of F is served the bad answer and the dispute is upheld. This
+works for checkers that judge one answer at a time; a consensus verdict can't be re-checked from one
+answer.
+
 **A sample, from the gateway's own store.** Which requests are re-checked is decided after the fact,
 by the chain. The hash of the block 60 blocks
 after the receipt's block (about 15 s locally; 3 blocks, about 36 s, elsewhere) picks the sample. The
@@ -268,10 +282,9 @@ access to the miners and the gateway.
   a shopper paid for, but only among other token users. A gateway with few of them, or one that spots a
   purchase followed closely by the requests, can still guess. The account that buys the tokens is
   visible to the gateway, and on chain its funding can be traced, so it shouldn't be the validator's own.
-- **Lies with no payout.** A lie that earns nobody weight can't be caught from copies. One example is
-  calling a colluding miner's wrong answer right while it keeps quiet: its receipt is excluded, but the
-  customer may still have been served that wrong answer. Such a lie is caught by the sampled audit
-  (probability `auditRate` each) or by mystery shopping.
+- **Wrong answers served under a consensus checker.** A customer can prove a wrong answer was called
+  right only when the checker judges one answer at a time. Under a consensus checker, that lie is left
+  to the sampled audit, the miners' copies (if every miner shows its copy) and mystery shopping.
 - **Customer data held.** Checking answers means someone keeps them for a while:
   - the gateway keeps the sampled share of request and response bodies for 10 minutes
     (`gateway.auditRetentionSec`; 0 keeps none, and then every sampled audit fails), and deletes the rest

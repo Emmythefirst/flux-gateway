@@ -106,6 +106,19 @@ async function request() {
   const text = args.includes('--junk') ? 'Hello, could you check my order status?' : generateInvoice(Math.floor(Math.random() * 1e9)).request.text
   const res = await fetch(`${gw}/v1/extract`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ text }) })
   const out: any = await res.json()
+  // check what we were served: the receipt's hash, the miner's signature, and the public checker's verdict
+  if (res.status === 200) {
+    const { checkServed } = await import('../client/verify.ts'), { checkerFor } = await import('../checker/registry.ts')
+    const served = await checkServed(checkerFor(cfg.checker), text, out, info.gateway_hotkey, out.receipts?.[0]?.chain ?? '')
+    if (served.ok) say(c.dim('checked: the answer is the one its receipt describes, signed by the miner, and the checker agrees'))
+    else {
+      say(c.red(`the answer does not match its receipt: ${served.why}`))
+      if (served.dispute && cfg.validator.disputePort) {
+        const d = await fetch(`http://127.0.0.1:${cfg.validator.disputePort}/v1/disputes`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(served.dispute) }).then(r => r.json()).catch(() => null) as any
+        say(d ? `dispute sent to the validator: ${d.upheld ? 'upheld' : `rejected (${d.why})`}` : 'could not reach the validator to send the dispute')
+      }
+    }
+  }
   for (const r of out.receipts ?? []) say(`  UID ${r.miner_uid}  ${r.pass ? c.green('PASS') : c.red('FAIL')}  ${r.reason}`)
   say(res.status === 200 ? `answered by UID ${out.miner_uid}; charged ${out.charged_tao} TAO; balance ${await balance()} TAO` : `${res.status} ${out.error} (not charged)`)
   say(c.dim(`dashboard: ${gw}/#${out.request_id}`))

@@ -34,6 +34,8 @@ export interface FluxConfig {
     paymentWeights?: { gamma: number; transfer: number }
     /** Gateways whose receipts this validator scores from (each trusted separately). Default: the local gateway. */
     gateways?: string[]
+    /** Port for customer disputes (POST /v1/disputes, see src/client/verify.ts). Unset = not listening. */
+    disputePort?: number
     /** Proven misbehaviour (starving, steering, withholding, phantom failures, beacon or fanout games, skewed
      *  assignment rates) keeps a gateway distrusted at least this long after it was last seen. Default 3600. */
     distrustHoldSec?: number
@@ -78,7 +80,7 @@ export function defaultConfig(): FluxConfig {
     gateway: { port: 8080, priceRao: 10_000_000, priceGamma: 10_000_000, minerTimeoutMs: 5000, canaryEverySec: 0, fanout: 0, auditRate: 0.2, auditRetentionSec: 600, rateLimit: { capacity: 10, refillPerSec: 1 } },
     // The chain rejects exactly 127.0.0.1 as an axon IP; 127.0.0.2 is still loopback on Linux.
     miners: { axonIp: '127.0.0.2', goodPort: 8091, badPort: 8092 },
-    validator: { intervalSec: 5, sampleRate: 0.2, crossCheckTolerance: 0.5 },
+    validator: { intervalSec: 5, sampleRate: 0.2, crossCheckTolerance: 0.5, disputePort: 8099 },
     localTaoUsd: 400,
     localCommitReveal: false,
     service: { role: 'owner' },
