@@ -78,18 +78,10 @@ export function consensusChecker(o: ConsensusOptions = DEFAULT_CONSENSUS): Check
   }
 }
 
-// ---- canaries: restate a sentence built from a seed; the known answer is the sentence itself ----
-const SUBJECTS = ['the council', 'a small bakery', 'the river authority', 'our school board', 'the city library', 'a local farmer', 'the transit agency', 'the museum']
-const VERBS = ['approved', 'postponed', 'announced', 'rejected', 'expanded', 'reviewed', 'funded', 'cancelled']
-const OBJECTS = ['a new bridge budget', 'the summer festival', 'longer opening hours', 'a solar roof project', 'the bus timetable', 'a water quality report', 'two new classrooms', 'the harvest market']
-const WHEN = ['on Tuesday', 'after a long debate', 'last weekend', 'this morning', 'before the holidays', 'in a short meeting', 'despite objections', 'by a wide margin']
-
-export function canarySentence(seed: number): string {
-  let x = (seed >>> 0) || 1
-  const next = (n: number) => { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x % n }
-  const cap = (s: string) => s[0].toUpperCase() + s.slice(1)
-  return `${cap(SUBJECTS[next(8)])} ${VERBS[next(8)]} ${OBJECTS[next(8)]} ${WHEN[next(8)]}.`
-}
+// ---- canaries: restate a sentence from a corpus of real-looking text; the known answer is the sentence ----
+// (A fixed template, as this example first used, is easy to tell from real traffic: see test/realism.test.ts.)
+import { canarySentence, trafficSentence } from './corpus.ts'
+export { canarySentence, trafficSentence }
 
 export function textCanary(seed: number): Canary<TextRequest, TextAnswer> {
   const sentence = canarySentence(seed)

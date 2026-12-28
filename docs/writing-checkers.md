@@ -28,8 +28,8 @@ two can't drift apart. `ctx.weights` gives each answer's vote weight, from its m
 `canary(seed)` returns a request whose right answer the checker knows, and a `judge` that scores an
 answer against it. It must be deterministic: validators regenerate the canary from the seed in the
 receipt. A canary passes at a score of 0.5 or more. Both examples have one: the invoice checker
-generates an invoice and knows its true extraction, and the consensus checker asks for a seeded
-sentence to be restated.
+generates an invoice and knows its true extraction, and the consensus checker asks for a sentence
+from its corpus to be restated.
 
 Canaries are only as good as they are hard to spot. Miners must not be able to tell them from customer
 requests, so draw them from the same kind of input customers send. Validators use the same generator
@@ -43,11 +43,15 @@ either; 70% or more means it can. You can run the same test on any two sets of r
 `canaryRealism(real, canaries)` from `src/core/realism.ts`.
 
 The test is deliberately simple, so passing it rules out the obvious tells, not every tell. The repo's
-own examples show both sides (`test/realism.test.ts`):
-- invoice canaries next to generated invoices: indistinguishable;
-- the consensus example's template sentences next to varied real text: easy to spot. Its demo works
-  because the demo's customers send the same template. A real subnet's canaries must come from
-  real-looking inputs.
+own examples show what passes and what doesn't (`test/realism.test.ts`):
+- **invoice canaries** next to generated invoices: indistinguishable;
+- **a fixed sentence template** next to real text: easy to spot. The consensus example first used one,
+  so it now draws canaries from a corpus of 157 varied, real-looking sentences
+  (`src/examples/consensus/corpus.ts`), split so canaries and traffic never share one;
+- **that corpus, each sentence used once:** indistinguishable from traffic;
+- **the same small pool reused many times:** recognisable again, because a miner (or the classifier)
+  learns which sentences are tests. A real subnet needs a fresh source of canaries, such as new inputs
+  labelled offline. When a pool starts to repeat, the gateway's realism check reports it.
 
 ## Four patterns, from strongest to weakest
 

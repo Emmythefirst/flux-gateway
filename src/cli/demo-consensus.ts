@@ -20,7 +20,7 @@ import { verifyReceipt, type Receipt } from '../core/receipts.ts'
 import { weightsFromReceipts, paymentWeightsFor } from '../core/weights.ts'
 import { reliabilityAt } from '../core/reliability.ts'
 import { runChecker } from '../checker/types.ts'
-import { consensusChecker, canarySentence, similarity } from '../examples/consensus/checker.ts'
+import { consensusChecker, trafficSentence, similarity } from '../examples/consensus/checker.ts'
 import { createApiKey } from '../gateway/billing.ts'
 import { buyTokens, type Token } from '../client/tokens.ts'
 import { ensureLocalChain, bootstrapLocal } from './bootstrap.ts'
@@ -133,7 +133,7 @@ export async function demoConsensus(): Promise<boolean> {
     // the customer pays with prepaid tokens, like the validator's shopper does
     const tokens = new Map<string, Token[]>([[A, await buyTokens(A, keyA, 10)], [B, await buyTokens(B, keyB, 10)]])
     const ask = async (url: string, _key: string) => {
-      const sentence = canarySentence(Math.floor(Math.random() * 2 ** 31))
+      const sentence = trafficSentence(Math.floor(Math.random() * 2 ** 31)) // customer text: never one of the canaries
       const r = await fetch(`${url}/v1/extract`, { method: 'POST', headers: { authorization: tokens.get(url)!.shift()!.header, 'content-type': 'application/json' }, body: JSON.stringify({ text: `Summarise: ${sentence}` }) })
       return { sentence, status: r.status, body: (await r.json()) as any }
     }
