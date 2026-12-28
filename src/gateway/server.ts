@@ -17,8 +17,8 @@ import { cryptoReady, keyFromUri, randomId, sha256Hex, verifySr25519 } from '../
 import { connect, metagraph, raoToTao, chainId, type Neuron } from '../core/chain.ts'
 import { openDb, kvGet, kvSet } from '../core/db.ts'
 import { sign as btSign, verify as btVerify, AuthError, NonceStore } from '../core/btauth.ts'
-import { signReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt, type CallStatus } from '../core/receipts.ts'
-import { runChecker, type Checker, type CheckResult } from '../checker/types.ts'
+import { signReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt, type CallStatus, type PaymentKind } from '../core/receipts.ts'
+import { runChecker, judgeCanary, type Checker, type CheckResult } from '../checker/types.ts'
 import { invoiceChecker } from '../examples/invoice/checker.ts'
 import { reserve, refund, settle, balance, lookupApiKey, createApiKey, gammaAccount, isGammaAccount, gammaBalanceDoc, type ApiKeyRow } from './billing.ts'
 import { watchPayments } from './deposits.ts'
@@ -26,6 +26,7 @@ import { servicesDocument, openApiSpec, pricingDocument } from './service-docs.t
 import { dashboardSnapshot, dashboardFile, type LatestRun } from './dashboard.ts'
 import { auditTiming, decidePendingAudits } from '../core/audit-sample.ts'
 import { assignMiners, assignmentSeed, contentSha256, seedBlockOf } from '../core/assignment.ts'
+import { reliabilityAt, requestBody } from '../core/reliability.ts'
 
 const cfg = loadConfig()
 if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
@@ -133,49 +134,81 @@ async function callMiner(m: Neuron, requestId: string, body: Buffer, request: un
   }
 }
 
-// ---- the core loop for one customer request ----
-async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?: string): Promise<{ status: number; body: unknown }> {
-  const ms = miners()
-  if (ms.length === 0) return { status: 503, body: { error: 'no_miners' } }
-  const price = priceFor(key.customer_address)
-  if (!reserve(db, key.customer_address, price)) return { status: 402, body: isGammaAccount(key.customer_address) ? { error: 'insufficient_balance', spend_gamma_at: gateway.address, netuid, price_gamma: String(price / 1e9) } : { error: 'insufficient_balance', deposit_to: billing.address, price_tao: raoToTao(price) } }
+// which miners get a request: the chain's block hash and the payload decide, not the gateway
+async function dispatch(text: string) {
   const requestId = randomId('req')
-  const body = Buffer.from(JSON.stringify({ request_id: requestId, text: request.text }))
-  // which miners get it: the chain's block hash and the customer's payload decide, not the gateway
-  const block = head, contentSha = contentSha256({ text: request.text })
+  const body = Buffer.from(requestBody(requestId, text))
+  const block = head, contentSha = contentSha256({ text })
+  const ms = miners()
   const assigned = new Set(assignMiners(assignmentSeed(contentSha, await seedHash(block)), ms.map(m => m.hotkey), cfg.gateway.fanout))
   const targets = ms.filter(m => assigned.has(m.hotkey))
   const called = fault && (fault[1] === 'skip' || fault[1] === 'fake-timeout') ? targets.filter(m => m.hotkey !== fault[2]) : targets
-  const results = await Promise.all(called.map(m => callMiner(m, requestId, body, request)))
+  const results = await Promise.all(called.map(m => callMiner(m, requestId, body, { text })))
   if (fault?.[1] === 'fake-timeout') { const victim = targets.find(m => m.hotkey === fault[2]); if (victim) results.push({ miner: victim, status: 'timeout', latency: cfg.gateway.minerTimeoutMs, check: { pass: false, score: 0, reason: `no answer within ${cfg.gateway.minerTimeoutMs} ms` } }) }
-  // the owner's checker sees every answer at once (`checkAll` lets it compare miners, e.g. consensus)
-  const answered = results.filter(r => r.status === 'ok' && r.raw)
-  const verdicts = await runChecker(checker, request, answered.map(r => r.answer))
-  answered.forEach((r, i) => { r.check = r.answer === undefined ? { pass: false, score: 0, reason: 'response is not JSON' } : verdicts[i] })
-  const winner = results.filter(r => r.check.pass).sort((a, b) => b.check.score - a.check.score || a.latency - b.latency)[0]
-  const paid = !!winner
-  if (paid) settle(db, key.customer_address, price); else refund(db, key.customer_address, price)
-  const ts = new Date().toISOString()
-  const receipts: Receipt[] = results.map(r => signReceipt(gateway, {
-    v: 1, request_id: requestId, chain: genesis, netuid, gateway_hotkey: gateway.address, miner_hotkey: r.miner.hotkey, miner_uid: r.miner.uid,
-    request_sha256: sha256Hex(body), response_sha256: r.raw ? sha256Hex(r.raw) : null, miner_signature: r.sig ?? null,
-    status: r.status, pass: r.check.pass, score: r.check.score, reason: r.check.reason, latency_ms: r.latency, block, content_sha256: contentSha, fanout: cfg.gateway.fanout, chosen: r === winner, paid, payment: isGammaAccount(key.customer_address) ? 'gamma' : 'transfer', ts,
+  return { requestId, body, block, contentSha, results }
+}
+
+type Dispatched = Awaited<ReturnType<typeof dispatch>>
+/** Sign one receipt per miner call and store receipts and audit bodies. Synchronous from signing to insert,
+ *  so a receipt is stored the moment its ts exists (canary weights depend on that, see core/reliability.ts). */
+function store(d: Dispatched, ts: string, o: { winner?: CallResult; paid: boolean; payment: PaymentKind; canarySeed: number | null }, requestRow?: (insert: typeof db) => void): Receipt[] {
+  const receipts: Receipt[] = d.results.map(r => signReceipt(gateway, {
+    v: 1, request_id: d.requestId, chain: genesis, netuid, gateway_hotkey: gateway.address, miner_hotkey: r.miner.hotkey, miner_uid: r.miner.uid,
+    request_sha256: sha256Hex(d.body), response_sha256: r.raw ? sha256Hex(r.raw) : null, miner_signature: r.sig ?? null,
+    status: r.status, pass: r.check.pass, score: r.check.score, reason: r.check.reason, latency_ms: r.latency, block: d.block, content_sha256: d.contentSha,
+    fanout: cfg.gateway.fanout, canary_seed: o.canarySeed, chosen: r === o.winner, paid: o.paid, payment: o.payment, ts,
   }))
   const expires = Math.floor(Date.now() / 1000) + cfg.gateway.auditRetentionSec
   db.exec('BEGIN')
   try {
-    db.prepare('INSERT INTO requests (request_id, key_id, idempotency_key, status, charged_rao, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, key.id, idemKey ?? null, paid ? 'answered' : 'no_passing_answer', paid ? price : 0, ts)
+    requestRow?.(db)
     const insR = db.prepare('INSERT INTO receipts (request_id, miner_hotkey, json) VALUES (?, ?, ?)')
-    for (const r of receipts) if (!(fault?.[1] === 'withhold' && r.miner_hotkey === fault[2])) insR.run(requestId, r.miner_hotkey, JSON.stringify(r))
+    for (const r of receipts) if (!(fault?.[1] === 'withhold' && r.miner_hotkey === fault[2])) insR.run(d.requestId, r.miner_hotkey, JSON.stringify(r))
     if (cfg.gateway.auditRetentionSec > 0) {
       const insA = db.prepare('INSERT INTO audit (request_id, miner_hotkey, body, expires_at) VALUES (?, ?, ?, ?)')
-      insA.run(requestId, '', body.toString('utf8'), expires)
-      for (const r of results) if (r.raw) insA.run(requestId, r.miner.hotkey, r.raw.toString('utf8'), expires)
-      db.prepare('INSERT INTO audit_pending (request_id, block) VALUES (?, ?)').run(requestId, block)
+      insA.run(d.requestId, '', d.body.toString('utf8'), expires)
+      for (const r of d.results) if (r.raw) insA.run(d.requestId, r.miner.hotkey, r.raw.toString('utf8'), expires)
+      db.prepare('INSERT INTO audit_pending (request_id, block) VALUES (?, ?)').run(d.requestId, d.block)
     }
     db.exec('COMMIT')
   } catch (e) { db.exec('ROLLBACK'); throw e }
-  for (const r of results) console.log(`${requestId} uid ${r.miner.uid} ${r.status} ${r.check.pass ? 'PASS' : 'FAIL'} score=${r.check.score} ${r.latency}ms: ${r.check.reason}`)
+  if (o.canarySeed !== null) { canaries.push(...receipts); canaries.splice(0, Math.max(0, canaries.length - 2000)) }
+  for (const r of d.results) console.log(`${d.requestId} uid ${r.miner.uid} ${r.status} ${r.check.pass ? 'PASS' : 'FAIL'} score=${r.check.score} ${r.latency}ms: ${r.check.reason}`)
+  return receipts
+}
+
+// ---- canaries: known-answer requests mixed into real traffic; their record weighs each miner's vote ----
+const canaries: Receipt[] = (db.prepare('SELECT json FROM receipts ORDER BY seq DESC LIMIT 2000').all() as { json: string }[]).map(r => JSON.parse(r.json) as Receipt).filter(r => r.canary_seed != null).reverse()
+if (checker.canary && cfg.gateway.canaryEverySec > 0) {
+  console.log(`canaries: a known-answer request to the assigned miners every ${cfg.gateway.canaryEverySec} s (never billed, published as receipts)`)
+  setInterval(async () => {
+    if (miners().length === 0) return
+    const seed = Math.floor(Math.random() * 2 ** 31), canary = checker.canary!(seed)
+    const d = await dispatch(canary.request.text)
+    for (const r of d.results) if (r.status === 'ok') r.check = judgeCanary(canary, r.answer) // a non-JSON answer judges as undefined: 0
+    store(d, new Date().toISOString(), { paid: false, payment: 'none', canarySeed: seed })
+  }, cfg.gateway.canaryEverySec * 1000).unref()
+}
+
+// ---- the core loop for one customer request ----
+async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?: string): Promise<{ status: number; body: unknown }> {
+  if (miners().length === 0) return { status: 503, body: { error: 'no_miners' } }
+  const price = priceFor(key.customer_address)
+  if (!reserve(db, key.customer_address, price)) return { status: 402, body: isGammaAccount(key.customer_address) ? { error: 'insufficient_balance', spend_gamma_at: gateway.address, netuid, price_gamma: String(price / 1e9) } : { error: 'insufficient_balance', deposit_to: billing.address, price_tao: raoToTao(price) } }
+  const d = await dispatch(request.text)
+  const { requestId, body, results } = d
+  // the owner's checker sees every answer at once (`checkAll` lets it compare miners, e.g. consensus),
+  // each vote weighted by that miner's canary record up to this receipt's ts (fixed before judging)
+  const ts = new Date().toISOString()
+  const answered = results.filter(r => r.status === 'ok' && r.raw)
+  const weights = answered.map(r => reliabilityAt(canaries, r.miner.hotkey, Date.parse(ts)))
+  const verdicts = await runChecker(checker, request, answered.map(r => r.answer), { weights })
+  answered.forEach((r, i) => { r.check = r.answer === undefined ? { pass: false, score: 0, reason: 'response is not JSON' } : verdicts[i] })
+  const winner = results.filter(r => r.check.pass).sort((a, b) => b.check.score - a.check.score || a.latency - b.latency)[0]
+  const paid = !!winner
+  if (paid) settle(db, key.customer_address, price); else refund(db, key.customer_address, price)
+  const receipts = store(d, ts, { winner, paid, payment: isGammaAccount(key.customer_address) ? 'gamma' : 'transfer', canarySeed: null }, x =>
+    x.prepare('INSERT INTO requests (request_id, key_id, idempotency_key, status, charged_rao, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(requestId, key.id, idemKey ?? null, paid ? 'answered' : 'no_passing_answer', paid ? price : 0, ts))
   if (paid) latestRun = { requestId, request: body.toString('utf8'), responses: new Map(results.filter(r => r.raw).map(r => [r.miner.hotkey, r.raw!.toString('utf8')])) }
   if (!paid) return { status: 502, body: { error: 'no_passing_answer', request_id: requestId, ...charged(key.customer_address, 0), reasons: results.map(r => ({ miner_uid: r.miner.uid, reason: r.check.reason })), receipts } }
   return { status: 200, body: { request_id: requestId, result: winner.answer, miner_hotkey: winner.miner.hotkey, miner_uid: winner.miner.uid, score: winner.check.score, ...charged(key.customer_address, price), receipts } }

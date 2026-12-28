@@ -92,7 +92,8 @@ async function build(ctx: DashboardContext) {
   for (const r of db.prepare('SELECT key_id, charged_rao FROM requests WHERE charged_rao > 0').all() as { key_id: string; charged_rao: number }[]) revenue[unitOf(r.key_id)] += r.charged_rao / 1e9
 
   // per-miner from every receipt
-  const all = (db.prepare('SELECT json FROM receipts').all() as { json: string }[]).map(r => JSON.parse(r.json) as Receipt)
+  // customer traffic only: canaries (known-answer requests, never billed) are not part of a miner's service record
+  const all = (db.prepare('SELECT json FROM receipts').all() as { json: string }[]).map(r => JSON.parse(r.json) as Receipt).filter(r => r.canary_seed == null)
   const neurons = ctx.neurons()
   const block = await bestBlock(api)
   const permits = neurons.filter(n => n.permit && n.hotkey !== ctx.serviceHotkey)

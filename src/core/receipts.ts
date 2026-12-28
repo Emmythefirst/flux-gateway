@@ -5,7 +5,7 @@ import { stringToU8a, u8aToHex } from '@polkadot/util'
 import { canonicalJson, verifySr25519, type KeyringPair } from './crypto.ts'
 
 export type CallStatus = 'ok' | 'timeout' | 'error' | 'bad_signature'
-export type PaymentKind = 'transfer' | 'gamma'
+export type PaymentKind = 'transfer' | 'gamma' | 'none'
 
 export interface ReceiptBody {
   v: 1
@@ -34,6 +34,9 @@ export interface ReceiptBody {
   /** sha256 of the canonical JSON of the customer's payload ({ text }): seeds the miner assignment.
    *  Customers can compute it themselves; sampled audits check it against the request body. */
   content_sha256: string
+  /** Set on canaries (known-answer requests from the checker's `canary(seed)`, never billed): the seed,
+   *  so anyone can regenerate the request and its answer. null on customer requests. */
+  canary_seed: number | null
   /** How many miners the request was assigned to (0 = all eligible). Signed, so every request is judged
    *  by its own rule; validators distrust a gateway that keeps changing it. */
   fanout: number

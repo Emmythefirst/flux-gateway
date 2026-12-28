@@ -26,7 +26,8 @@ import { findAssignmentGaps, assignmentSeed, seedBlockOf, contentSha256, fanoutC
 import { judgeFailures, type Observation } from '../core/failures.ts'
 import { auditTiming, isSampled, checkReceiptBlock } from '../core/audit-sample.ts'
 import { invoiceChecker } from '../examples/invoice/checker.ts'
-import { runChecker } from '../checker/types.ts'
+import { runChecker, judgeCanary } from '../checker/types.ts'
+import { reliabilityAt, requestBody } from '../core/reliability.ts'
 import { generateInvoice } from '../examples/invoice/invoice.ts'
 
 const cfg = loadConfig()
@@ -67,6 +68,7 @@ class Gateway {
   auditRate: number | null = null        // share of requests whose bodies it says it keeps (from /v1/info)
   disagreements = 0                      // failed audits: wrong verdicts, missing bodies, backdated blocks
   auditFailures: { request_id: string; why: string }[] = []
+  canaries: Receipt[] = []               // its canary receipts: each miner's vote weight comes from these
   rejected = 0
   withholding = new WithholdingTracker()
   coverage = new CoverageTracker()
@@ -76,6 +78,18 @@ class Gateway {
   constructor(readonly url: string) {}
 }
 const gateways = gatewayUrls.map(u => new Gateway(u))
+function failAudit(g: Gateway, id: string, why: string) {
+  g.disagreements++; g.auditFailures.push({ request_id: id, why }); g.auditFailures.splice(0, Math.max(0, g.auditFailures.length - 20))
+  log(`[${g.url}] audit ${id}: FAILED, ${why}`)
+}
+/** Vote weights for one request's answers, rebuilt from the gateway's canary receipts exactly as it did. */
+const weightsFor = (g: Gateway, rs: Receipt[]) => ({ weights: rs.map(rec => reliabilityAt(g.canaries, rec.miner_hotkey, Date.parse(rec.ts))) })
+/** A canary receipt must be the request its seed generates, unbilled. */
+function checkCanaryReceipt(r: Receipt): string | undefined {
+  if (!invoiceChecker.canary) return 'this checker has no canaries'
+  if (r.paid || r.payment !== 'none') return 'canary marked as paid'
+  if (sha256Hex(requestBody(r.request_id, invoiceChecker.canary(r.canary_seed!).request.text)) !== r.request_sha256) return 'canary request is not the one its seed generates'
+}
 
 async function pullMinerLog(m: Neuron): Promise<boolean> {
   const ml = minerLogs.get(m.hotkey) ?? { entries: [], cursor: 0 }
@@ -105,7 +119,17 @@ async function auditOne(g: Gateway, r: Receipt, ours: Receipt[]): Promise<'agree
     if (typeof body !== 'string' || sha256Hex(body) !== rec.response_sha256) return 'disagree'
     try { answers.push(JSON.parse(body)) } catch { answers.push(undefined) }
   }
-  const mine = await runChecker(invoiceChecker as any, request, answers)
+  if (r.canary_seed != null) {
+    // a canary: judge each answer against the answer its seed generates
+    const canary = invoiceChecker.canary!(r.canary_seed)
+    for (const [i, rec] of answered.entries()) {
+      const expect = judgeCanary(canary, answers[i] as any)
+      if (expect.pass !== rec.pass || Math.abs(expect.score - rec.score) > 1e-6) return 'disagree'
+    }
+    return 'agree'
+  }
+  // the same vote weights the gateway used (each miner's canary record before this receipt's ts)
+  const mine = await runChecker(invoiceChecker as any, request, answers, weightsFor(g, answered))
   for (const [i, rec] of answered.entries()) {
     const expect = answers[i] === undefined ? { pass: false, score: 0 } : mine[i]
     if (expect.pass !== rec.pass || Math.abs(expect.score - rec.score) > 1e-6) return 'disagree'
@@ -154,6 +178,11 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
         : r.gateway_hotkey !== g.hotkey ? { ok: false, why: 'signed by a different hotkey than this gateway' }
         : verifyReceipt(r, g.hotkey, thisChain)
       if (!v.ok || r.netuid !== netuid) { g.rejected++; log(`[${g.url}] rejected receipt ${r.request_id}: ${v.why ?? 'wrong netuid'}`); continue }
+      if (r.canary_seed != null) {
+        const bad = checkCanaryReceipt(r)
+        if (bad) { g.rejected++; failAudit(g, r.request_id, bad); continue }
+        g.canaries.push(r); g.canaries.splice(0, Math.max(0, g.canaries.length - 2000))
+      }
       g.window.push(r); g.all.push(r)
       g.published.push({ request_id: r.request_id, miner_hotkey: r.miner_hotkey, request_sha256: r.request_sha256 })
     }
@@ -163,12 +192,12 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
 
   // 2. audit exactly the paid requests a later block's hash sampled (core/audit-sample.ts). Waits until
   //    the deciding block is final; checks first that the receipt didn't name a backdated block.
-  const fail = (id: string, why: string) => { g.disagreements++; g.auditFailures.push({ request_id: id, why }); g.auditFailures.splice(0, Math.max(0, g.auditFailures.length - 20)); log(`[${g.url}] audit ${id}: FAILED, ${why}`) }
+  const fail = (id: string, why: string) => failAudit(g, id, why)
   const byReq = new Map<string, Receipt[]>()
   for (const r of g.window) byReq.set(r.request_id, [...(byReq.get(r.request_id) ?? []), r])
   const final = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber()
   for (const [id, rs] of byReq) {
-    if (g.audited.has(id) || !rs[0].paid) continue
+    if (g.audited.has(id) || !(rs[0].paid || rs[0].canary_seed != null)) continue // customer-paid requests and canaries
     const block = rs[0].block
     if (!Number.isInteger(block) || rs.some(r => r.block !== block)) { g.audited.add(id); fail(id, 'receipts name no block or different blocks'); continue }
     if (block + timing.delayBlocks > final) continue // not decided yet
@@ -248,7 +277,8 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     ...status, trusted: problems.length === 0, reason: problems.join('; ') || 'all checks passed',
     gatewayDisagreements: g.disagreements, auditFailures: g.auditFailures, auditRate: g.auditRate, crossCheckMismatches: mismatches, rejectedReceipts: g.rejected,
     verifiedReceipts: g.window.length, receiptIds: [...new Set(g.window.map(r => r.request_id))],
-    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, steered, fanout: g.all.at(-1)?.fanout ?? null, fanoutChanges: kChanges, phantom, failureReceiptsCounted: judged.counted, failureReceiptsExcluded: judged.excluded.size,
+    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, steered, fanout: g.all.at(-1)?.fanout ?? null, fanoutChanges: kChanges, canaries: new Set(g.canaries.map(c => c.request_id)).size,
+    reliability: Object.fromEntries(miners.map(m => [uidOf.get(m.hotkey), Math.round(reliabilityAt(g.canaries, m.hotkey, Date.now()) * 1000) / 1000])), phantom, failureReceiptsCounted: judged.counted, failureReceiptsExcluded: judged.excluded.size,
   }
 }
 

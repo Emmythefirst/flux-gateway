@@ -4,7 +4,7 @@ import type { Receipt, PaymentKind } from './receipts.ts'
 
 /** How much one paid request counts, by how it was paid. Gamma burns real value, so it always counts;
  *  a transfer goes to the operator, so self-paid traffic is nearly free and counts only if allowed. */
-export type PaymentWeights = Record<PaymentKind, number>
+export type PaymentWeights = Record<Exclude<PaymentKind, 'none'>, number>
 export const LOCAL_PAYMENT_WEIGHTS: PaymentWeights = { gamma: 1, transfer: 1 }
 export const STRICT_PAYMENT_WEIGHTS: PaymentWeights = { gamma: 1, transfer: 0 }
 /** Configured weights, else: transfers count on the local chain only (strict on any real network). */
@@ -23,7 +23,7 @@ export function tallyReceipts(receipts: Receipt[], paymentWeights: PaymentWeight
   const t = new Map<string, ScoreTally>()
   for (const r of receipts) {
     if (!r.paid) continue
-    const w = paymentWeights[r.payment ?? 'transfer'] ?? 0
+    const w = r.payment === 'none' ? 0 : (paymentWeights[r.payment ?? 'transfer'] ?? 0)
     if (w <= 0) continue
     const cur = t.get(r.miner_hotkey) ?? { sum: 0, n: 0 }
     cur.sum += w * (r.pass ? r.score : 0)

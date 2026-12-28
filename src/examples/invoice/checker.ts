@@ -4,7 +4,8 @@
 // 3. the line items add up to the total
 // 4. the answer is grounded in the input: invoice number, vendor, total and each item appear in the text
 import type { Checker, CheckResult } from '../../checker/types.ts'
-import type { Invoice, InvoiceRequest } from './invoice.ts'
+import { generateInvoice, type Invoice, type InvoiceRequest } from './invoice.ts'
+import { canonicalJson } from '../../core/crypto.ts'
 
 const TOL = 0.005
 const money = (x: number) => x.toFixed(2)
@@ -29,6 +30,11 @@ function schemaErrors(a: any): string[] {
 
 export const invoiceChecker: Checker<InvoiceRequest, Invoice> = {
   name: 'invoice-v1',
+  // a generated invoice whose true extraction is known: right = exactly the truth
+  canary(seed) {
+    const { request, truth } = generateInvoice(seed)
+    return { request, judge: a => (a !== undefined && canonicalJson(a) === canonicalJson(truth) ? 1 : 0) }
+  },
   check(request, answer): CheckResult {
     const schema = schemaErrors(answer)
     if (schema.length) return { pass: false, score: 0, reason: `schema: ${schema.slice(0, 3).join('; ')}` }
