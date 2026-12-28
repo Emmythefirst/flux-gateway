@@ -63,3 +63,27 @@ test('switching fanout request by request is counted', () => {
   assert.equal(fanoutChanges(rs), 9)
   assert.equal(fanoutChanges([{ request_id: 'a', fanout: 2 }, { request_id: 'a', fanout: 2 }, { request_id: 'b', fanout: 2 }]), 0)
 })
+
+import { assignmentShares, skewedShares } from '../src/core/assignment.ts'
+import { createHash } from 'node:crypto'
+const rnd = (i: number) => createHash('sha256').update(`v${i}`).digest('hex')
+
+test('fair assignments over many requests show no skew', () => {
+  const rs = Array.from({ length: 600 }, (_, i) => { const c = contentSha256({ text: `t${i}` }); return assignMiners(assignmentSeed(c, rnd(i)), miners.slice(0, 4), 2).map(m => R(`r${i}`, m, c, 2)) }).flat()
+  const shares = assignmentShares(rs, new Map(miners.slice(0, 4).map(m => [m, T0])), 20_000)
+  assert.equal(shares.get('miner0')!.expected, 300)
+  assert.deepEqual(skewedShares(shares), [])
+})
+
+test('handing out beacon values in pairs to keep a miner out is caught, though each assignment is valid', () => {
+  const pool = miners.slice(0, 4), victim = pool[0]
+  const rs: ReturnType<typeof R>[] = []
+  for (let i = 0; i < 400; i += 2) {
+    const a = contentSha256({ text: `a${i}` }), b = contentSha256({ text: `b${i}` }), v1 = rnd(i), v2 = rnd(i + 1)
+    const hits = (c: string, v: string) => (assignMiners(assignmentSeed(c, v), pool, 2).includes(victim) ? 1 : 0)
+    const swap = hits(a, v1) + hits(b, v2) > hits(a, v2) + hits(b, v1)
+    for (const [id, c, v] of [[`a${i}`, a, swap ? v2 : v1], [`b${i}`, b, swap ? v1 : v2]] as const) rs.push(...assignMiners(assignmentSeed(c, v), pool, 2).map(m => R(id, m, c, 2)))
+  }
+  const skew = skewedShares(assignmentShares(rs, new Map(pool.map(m => [m, T0])), 20_000))
+  assert.ok(skew.some(s => s.miner === victim && s.z < -4.5), JSON.stringify(skew))
+})

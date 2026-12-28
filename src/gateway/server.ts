@@ -26,8 +26,9 @@ import { servicesDocument, openApiSpec, pricingDocument } from './service-docs.t
 import { dashboardSnapshot, dashboardFile, type LatestRun } from './dashboard.ts'
 import { auditTiming, decidePendingAudits } from '../core/audit-sample.ts'
 import { assignMiners, assignmentSeed, contentSha256 } from '../core/assignment.ts'
-import { BeaconChain } from '../core/beacon.ts'
+import { BeaconChain, type BeaconReveal } from '../core/beacon.ts'
 import { reliabilityAt, requestBody } from '../core/reliability.ts'
+import { canaryRealism, type Realism } from '../core/realism.ts'
 
 const cfg = loadConfig()
 if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
@@ -68,14 +69,16 @@ const miners = () => neurons.filter(n => n.axon && n.hotkey !== gateway.address 
 //   FLUX_FAULT=steer:<hotkey>         always send that miner the request, in place of an assigned one
 //   FLUX_FAULT=misscore:<hotkey>      record that miner's passing answers as failed (a lie against it)
 //   FLUX_FAULT=inflate:<hotkey>       record that miner's failing answers as passing (a lie for it)
+//   FLUX_FAULT=reorder:<hotkey>       pair up in-flight requests and give them beacon values in whichever
+//                                     order leaves that miner out more often (each assignment stays valid)
 //   FLUX_FAULT=leak-canaries          tell miners which requests are canaries (header x-flux-canary: 1)
 //   FLUX_FAULT=drop-bodies            claim to keep bodies for audit, but delete them all once the sample is decided
 const dropBodies = process.env.FLUX_FAULT === 'drop-bodies', leakCanaries = process.env.FLUX_FAULT === 'leak-canaries'
-const fault = /^(skip|withhold|fake-timeout|steer|misscore|inflate):(\w{46,48})$/.exec(process.env.FLUX_FAULT ?? '')
-if (process.env.FLUX_FAULT && !fault && !dropBodies && !leakCanaries) throw new Error('FLUX_FAULT must be skip:<hotkey>, withhold:<hotkey>, fake-timeout:<hotkey>, steer:<hotkey>, misscore:<hotkey>, inflate:<hotkey>, drop-bodies or leak-canaries')
+const fault = /^(skip|withhold|fake-timeout|steer|misscore|inflate|reorder):(\w{46,48})$/.exec(process.env.FLUX_FAULT ?? '')
+if (process.env.FLUX_FAULT && !fault && !dropBodies && !leakCanaries) throw new Error('FLUX_FAULT must be skip:<hotkey>, withhold:<hotkey>, fake-timeout:<hotkey>, steer:<hotkey>, misscore:<hotkey>, inflate:<hotkey>, reorder:<hotkey>, drop-bodies or leak-canaries')
 if (leakCanaries) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will tell miners which requests are canaries !!!`)
 if (dropBodies) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will delete every body it should keep for audit !!!`)
-if (fault) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will ${({ skip: 'never call', withhold: 'withhold receipts for', 'fake-timeout': 'sign fake timeout receipts for', steer: 'send every request to', misscore: 'record failing scores for', inflate: 'record passing scores for' } as Record<string, string>)[fault[1]]} miner ${fault[2]} !!!`)
+if (fault) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will ${({ skip: 'never call', withhold: 'withhold receipts for', 'fake-timeout': 'sign fake timeout receipts for', steer: 'send every request to', misscore: 'record failing scores for', inflate: 'record passing scores for', reorder: 'reorder requests to leave out' } as Record<string, string>)[fault[1]]} miner ${fault[2]} !!!`)
 
 // ---- sampled retention: bodies are kept only for requests a LATER block's hash picks for audit ----
 // Each receipt names the best block at signing; once block + delay is final, its hash decides which
@@ -102,6 +105,20 @@ function reveal() {
   const r = beacon.reveal()
   kvSet(db, 'beacon.next', String(beacon.next))
   return r
+}
+// TEST-ONLY (FLUX_FAULT=reorder): hold a request up to 300 ms for a partner, then hand out the next two
+// values in the order that assigns the victim least. Every assignment stays valid; only the shares skew.
+let partner: { contentSha: string; give: (b: BeaconReveal) => void } | null = null
+function revealFor(contentSha: string): Promise<BeaconReveal> {
+  if (fault?.[1] !== 'reorder') return Promise.resolve(reveal())
+  const pool = miners().map(m => m.hotkey), hits = (c: string, v: BeaconReveal) => (assignMiners(assignmentSeed(c, v.value), pool, cfg.gateway.fanout).includes(fault![2]) ? 1 : 0)
+  if (partner) {
+    const p = partner; partner = null
+    const v1 = reveal(), v2 = reveal()
+    if (hits(p.contentSha, v1) + hits(contentSha, v2) <= hits(p.contentSha, v2) + hits(contentSha, v1)) { p.give(v1); return Promise.resolve(v2) }
+    p.give(v2); return Promise.resolve(v1)
+  }
+  return new Promise(give => { const me = { contentSha, give }; partner = me; setTimeout(() => { if (partner === me) { partner = null; give(reveal()) } }, 300) })
 }
 let latestRun: LatestRun | null = null // the dashboard's latest answered run, in memory only (never on disk)
 
@@ -151,7 +168,7 @@ async function callMiner(m: Neuron, requestId: string, body: Buffer, extraHeader
 async function dispatch(text: string, isCanary = false) {
   const requestId = randomId('req')
   const body = Buffer.from(requestBody(requestId, text))
-  const block = head, contentSha = contentSha256({ text }), b = reveal()
+  const block = head, contentSha = contentSha256({ text }), b = await revealFor(contentSha)
   const ms = miners()
   const assigned = new Set(assignMiners(assignmentSeed(contentSha, b.value), ms.map(m => m.hotkey), cfg.gateway.fanout))
   const targets = ms.filter(m => assigned.has(m.hotkey))
@@ -194,11 +211,21 @@ function store(d: Dispatched, ts: string, o: { winner?: CallResult; paid: boolea
 
 // ---- canaries: known-answer requests mixed into real traffic; their record weighs each miner's vote ----
 const canaries: Receipt[] = (db.prepare('SELECT json FROM receipts ORDER BY seq DESC LIMIT 2000').all() as { json: string }[]).map(r => JSON.parse(r.json) as Receipt).filter(r => r.canary_seed != null).reverse()
+// can miners tell canaries from customer requests? Measured on the last 200 of each, held in memory only
+const recentCustomer: string[] = [], recentCanary: string[] = []
+const remember = (list: string[], text: string) => { list.push(text); if (list.length > 200) list.shift() }
+let realism: Realism | null = null
+setInterval(() => {
+  if (recentCustomer.length < 20 || recentCanary.length < 20) return
+  realism = canaryRealism(recentCustomer, recentCanary)
+  if (realism.verdict !== 'indistinguishable') console.log(`WARNING canaries look different from customer requests: a simple classifier tells them apart ${Math.round(realism.accuracy * 100)}% of the time (50% = can't). Make the checker's canary(seed) draw from real-looking inputs.`)
+}, 60_000).unref()
 if (checker.canary && cfg.gateway.canaryEverySec > 0) {
   console.log(`canaries: a known-answer request to the assigned miners every ${cfg.gateway.canaryEverySec} s (never billed, published as receipts)`)
   setInterval(async () => {
     if (miners().length === 0) return
     const seed = Math.floor(Math.random() * 2 ** 31), canary = checker.canary!(seed)
+    remember(recentCanary, canary.request.text)
     const d = await dispatch(canary.request.text, true)
     for (const r of d.results) if (r.status === 'ok') r.check = judgeCanary(canary, r.answer) // a non-JSON answer judges as undefined: 0
     store(d, new Date().toISOString(), { paid: false, payment: 'none', canarySeed: seed })
@@ -210,6 +237,7 @@ async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?
   if (miners().length === 0) return { status: 503, body: { error: 'no_miners' } }
   const price = priceFor(key.customer_address)
   if (!reserve(db, key.customer_address, price)) return { status: 402, body: isGammaAccount(key.customer_address) ? { error: 'insufficient_balance', spend_gamma_at: gateway.address, netuid, price_gamma: String(price / 1e9) } : { error: 'insufficient_balance', deposit_to: billing.address, price_tao: raoToTao(price) } }
+  if (checker.canary && cfg.gateway.canaryEverySec > 0) remember(recentCustomer, request.text)
   const d = await dispatch(request.text)
   const { requestId, body, results } = d
   // the owner's checker sees every answer at once (`checkAll` lets it compare miners, e.g. consensus),
@@ -254,7 +282,7 @@ createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://x')
   try {
     if (req.method === 'GET' && url.pathname === '/v1/info') {
-      return send(res, 200, { netuid, gateway_hotkey: gateway.address, billing_address: billing.address, price_tao: raoToTao(cfg.gateway.priceRao), checker: checker.name, fanout: cfg.gateway.fanout, audit_rate: cfg.gateway.auditRate, audit_delay_blocks: timing.delayBlocks, beacon_tip: beacon.tip, miners: miners().map(m => ({ uid: m.uid, hotkey: m.hotkey })) })
+      return send(res, 200, { netuid, gateway_hotkey: gateway.address, billing_address: billing.address, price_tao: raoToTao(cfg.gateway.priceRao), checker: checker.name, fanout: cfg.gateway.fanout, audit_rate: cfg.gateway.auditRate, audit_delay_blocks: timing.delayBlocks, beacon_tip: beacon.tip, canary_realism: realism, miners: miners().map(m => ({ uid: m.uid, hotkey: m.hotkey })) })
     }
     if (req.method === 'GET' && url.pathname === '/v1/receipts') {
       const byId = url.searchParams.get('request_id')

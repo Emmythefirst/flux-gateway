@@ -22,7 +22,7 @@ import { verifyReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Recei
 import { weightsFromReceipts, crossCheck, means, tallyReceipts, paymentWeightsFor, type ScoreTally } from '../core/weights.ts'
 import { findGaps, retryMissing, WithholdingTracker, type MinerLogEntry } from '../core/minerlog.ts'
 import { CoverageTracker, DEFAULT_COVERAGE_POLICY } from '../core/coverage.ts'
-import { findAssignmentGaps, assignmentSeed, fanoutChanges } from '../core/assignment.ts'
+import { findAssignmentGaps, assignmentSeed, fanoutChanges, assignmentShares, skewedShares } from '../core/assignment.ts'
 import { BeaconVerifier } from '../core/beacon.ts'
 import { judgeFailures, type Observation } from '../core/failures.ts'
 import { auditTiming, isSampled, checkReceiptBlock } from '../core/audit-sample.ts'
@@ -74,6 +74,7 @@ class Gateway {
   audited = new Set<string>()
   minerChecked = new Set<string>()       // requests re-checked from the miners' own copies
   minerCheckedCount = 0
+  held = new Map<string, { text: string; until: number }>() // proven misbehaviour, held for distrustHoldSec
   withheldCopies = new Set<string>()     // `${request_id}:${miner}` receipts whose miner couldn't show its answer
   auditRate: number | null = null        // share of requests whose bodies it says it keeps (from /v1/info)
   disagreements = 0                      // failed audits: wrong verdicts, missing bodies, backdated blocks
@@ -279,6 +280,9 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
   // (receipts in g.all passed the beacon check above, so the value is the one the chain of reveals fixed)
   const assignment = findAssignmentGaps(g.all, eligible, DEFAULT_COVERAGE_POLICY.graceMs, r => (r.content_sha256 && r.beacon_value ? assignmentSeed(r.content_sha256, r.beacon_value) : undefined))
   const beaconGaps = g.beacon.gaps(), beaconDropped = g.beacon.abandoned()
+  // and over many requests, is each miner picked about as often as chance says? (catches reordering in-flight
+  // requests between beacon values, and self-paid payloads crafted toward a miner)
+  const skew = skewedShares(assignmentShares(g.all, eligible, DEFAULT_COVERAGE_POLICY.graceMs))
   const kChanges = fanoutChanges(g.all)
   g.coverage.observe(epoch, assignment.missing)
   g.steered.observe(epoch, assignment.extra)
@@ -304,20 +308,32 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     g.auditRate !== null && g.auditRate < cfg.validator.sampleRate && `keeps bodies for only ${g.auditRate * 100}% of requests, below the ${cfg.validator.sampleRate * 100}% this validator audits`,
     g.disagreements > 0 && `${g.disagreements} failed audit(s): ${[...new Set(g.auditFailures.map(f => f.why))].join(', ')}`,
     mismatches.length > 0 && `receipts contradict hidden tests for ${mismatches.length} miner(s)`,
-    withholding.distrust && `withholding: ${withholding.reason}`,
-    coverage.distrust && `starving miners: ${coverage.reason}`,
-    beaconGaps >= MAX_BEACON_GAPS && `skipped ${beaconGaps} beacon values (each skip throws away a miner assignment it didn't like)`,
-    beaconDropped > MAX_FANOUT_CHANGES && `started ${beaconDropped} new beacon chains before the old ones ran out`,
-    kChanges > MAX_FANOUT_CHANGES && `changes how many miners get each request (${kChanges} times in its last ${g.all.length} receipts)`,
-    steered.distrust && `sends miners work they weren't assigned (${steered.starved.reduce((a, s) => Math.max(a, s.requests), 0)} requests)`,
-    phantom.distrust && `claims miners failed calls they never received (${phantom.starved.reduce((a, s) => Math.max(a, s.requests), 0)} receipts)`,
   ].filter(Boolean) as string[]
+  // misbehaviour the gateway's own signed receipts (or the miners' signed logs) prove: held for at least an
+  // hour after it was last seen, so a gateway isn't forgiven as soon as the evidence leaves the window
+  // (10 epochs is ~27 s on the fast local chain). Failed audits above are already permanent.
+  const proven = ([
+    ['withholding', withholding.distrust && `withholding: ${withholding.reason}`],
+    ['starving', coverage.distrust && `starving miners: ${coverage.reason}`],
+    ['skew', skew.length > 0 && `picks miners at rates chance doesn't explain: ${skew.map(s => `uid ${uidOf.get(s.miner)} got ${s.assigned} of ~${s.expected} expected (z ${s.z})`).join(', ')}`],
+    ['beacon-gaps', beaconGaps >= MAX_BEACON_GAPS && `skipped ${beaconGaps} beacon values (each skip throws away a miner assignment it didn't like)`],
+    ['beacon-dropped', beaconDropped > MAX_FANOUT_CHANGES && `started ${beaconDropped} new beacon chains before the old ones ran out`],
+    ['fanout', kChanges > MAX_FANOUT_CHANGES && `changes how many miners get each request (${kChanges} times in its last ${g.all.length} receipts)`],
+    ['steering', steered.distrust && `sends miners work they weren't assigned (${steered.starved.reduce((a, s) => Math.max(a, s.requests), 0)} requests)`],
+    ['phantom', phantom.distrust && `claims miners failed calls they never received (${phantom.starved.reduce((a, s) => Math.max(a, s.requests), 0)} receipts)`],
+  ] as [string, string | false][]).filter((x): x is [string, string] => !!x[1])
+  const holdMs = (cfg.validator.distrustHoldSec ?? 3600) * 1000
+  for (const [kind, text] of proven) g.held.set(kind, { text, until: Date.now() + holdMs })
+  for (const [kind, h] of g.held) {
+    if (h.until < Date.now()) { g.held.delete(kind); continue }
+    problems.push(proven.some(([k]) => k === kind) ? h.text : `${h.text} (seen in the last ${Math.round(holdMs / 60_000)} min)`)
+  }
   if (problems.length) log(`[${g.url}] DISTRUSTED: ${problems.join('; ')}`)
   return {
     ...status, trusted: problems.length === 0, reason: problems.join('; ') || 'all checks passed',
     gatewayDisagreements: g.disagreements, auditFailures: g.auditFailures, auditRate: g.auditRate, crossCheckMismatches: mismatches, rejectedReceipts: g.rejected,
     verifiedReceipts: g.window.length, receiptIds: [...new Set(g.window.map(r => r.request_id))],
-    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, steered, fanout: g.all.at(-1)?.fanout ?? null, fanoutChanges: kChanges, minerChecked: g.minerCheckedCount, withheldCopies: g.window.filter(r => r.paid && g.withheldCopies.has(`${r.request_id}:${r.miner_hotkey}`)).length, mystery: { ...g.mystery, meanTruth: g.mystery.answered ? Math.round((g.mystery.truthSum / g.mystery.answered) * 1000) / 1000 : null }, beaconGaps, beaconDropped, canaries: new Set(g.canaries.map(c => c.request_id)).size,
+    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, steered, fanout: g.all.at(-1)?.fanout ?? null, fanoutChanges: kChanges, minerChecked: g.minerCheckedCount, withheldCopies: g.window.filter(r => r.paid && g.withheldCopies.has(`${r.request_id}:${r.miner_hotkey}`)).length, mystery: { ...g.mystery, meanTruth: g.mystery.answered ? Math.round((g.mystery.truthSum / g.mystery.answered) * 1000) / 1000 : null }, beaconGaps, beaconDropped, assignmentSkew: skew, canaries: new Set(g.canaries.map(c => c.request_id)).size,
     reliability: Object.fromEntries(miners.map(m => [uidOf.get(m.hotkey), Math.round(reliabilityAt(g.canaries, m.hotkey, Date.now()) * 1000) / 1000])), phantom, failureReceiptsCounted: judged.counted, failureReceiptsExcluded: judged.excluded.size,
   }
 }

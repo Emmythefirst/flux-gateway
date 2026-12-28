@@ -35,6 +35,20 @@ Canaries are only as good as they are hard to spot. Miners must not be able to t
 requests, so draw them from the same kind of input customers send. Validators use the same generator
 for mystery shopping: they buy known-answer requests through the gateway as an ordinary customer.
 
+**Check it.** While canaries run, the gateway keeps the last 200 customer requests and the last 200
+canaries in memory. Every minute it trains two simple classifiers to tell them apart (shape: length,
+digits, punctuation; and words), and reports their cross-validated accuracy at `/v1/info` as
+`canary_realism`, with a warning in its log when they can tell. About 50% means a miner can't tell
+either; 70% or more means it can. You can run the same test on any two sets of requests with
+`canaryRealism(real, canaries)` from `src/core/realism.ts`.
+
+The test is deliberately simple, so passing it rules out the obvious tells, not every tell. The repo's
+own examples show both sides (`test/realism.test.ts`):
+- invoice canaries next to generated invoices: indistinguishable;
+- the consensus example's template sentences next to varied real text: easy to spot. Its demo works
+  because the demo's customers send the same template. A real subnet's canaries must come from
+  real-looking inputs.
+
 ## Four patterns, from strongest to weakest
 
 | Pattern | Works for | Example in this repo |

@@ -59,7 +59,10 @@ Flux runs against a real subtensor node. Nothing on the chain side is mocked.
 Flux's validator scores miners from gateway receipts, so the question is what a dishonest gateway,
 owner or miner can still do. Each check below runs **per gateway**: a validator can score from
 several gateways (`validator.gateways`), and one that fails a check is dropped while the others
-keep counting (`flux demo --multi`, run in CI).
+keep counting (`flux demo --multi`, run in CI). A failed audit drops a gateway for good. Misbehaviour
+its own signed receipts or the miners' signed logs prove (starving, steering, withholding, faked
+failures, beacon or fanout games, skewed assignment rates) keeps it dropped for at least an hour after it
+was last seen (`validator.distrustHoldSec`), even when the strikes age out of their window.
 
 **Who may sign receipts.** Decided by the chain, never the gateway: the subnet owner hotkey, or a
 hotkey that holds a validator permit **and** has published a service on the subnet. So any
@@ -99,10 +102,19 @@ the receipts alone, and customers can check their own. Each request is judged by
   epochs. A miner must have been seen serving for 20 seconds before it's expected.
 - **A gateway whose `k` changes more than twice** is distrusted. A smaller `k` drops the lowest-ranked
   miners, so choosing `k` request by request would be another way to trim a miner.
+- **A miner picked far more or less often than chance** distrusts the gateway (|z| ≥ 4.5, once 30 or
+  more picks are expected). This catches what no single assignment shows. One case is a gateway that
+  decides which of its in-flight requests gets which beacon value, so a miner is left out more often.
+  Another is payloads crafted toward a friendly miner.
 
 The multi-gateway demo shows starvation caught with every miner assigned. `flux demo --sampling` runs
-four miners with `k = 2`: the customer recomputes all 12 assignments from the receipts, and a second
-gateway that steers work to a friendly miner is caught and dropped. Both run in CI.
+four miners with `k = 2`. The customer recomputes all 12 assignments from the receipts, and two
+cheating gateways are dropped:
+- **B** steers work to a friendly miner.
+- **C** pairs up in-flight requests and hands out its beacon values to keep a good miner out. All 400 of
+  C's assignments are individually valid, but that miner got 113 where chance gives about 200 (z −6.5).
+
+Both demos run in CI.
 
 **Withholding receipts.** Each miner logs every request it answers, with the gateway's btauth/1
 signature over that request, so a miner can't invent calls to frame the gateway. The validator
@@ -224,14 +236,16 @@ and returns the same weights as the TypeScript validator. It is parity-tested an
 access to the miners and the gateway.
 
 **Still open:**
-- **Steering what's left** (only with `k` miners per request). With several requests in flight at once,
-  the gateway decides which one gets which beacon index. A gateway that pays for its own requests knows
-  its future beacon values, so it can craft payloads toward a chosen miner. Because weights are a mean
-  score, extra requests alone don't help that miner. They matter only together with crafted inputs,
-  which still face the checker and the hidden tests. Self-paid transfers count for nothing by default on
-  real networks, and gamma costs burned alpha.
+- **Small steering stays below the statistics** (only with `k` miners per request). Reordering
+  in-flight requests, or crafting self-paid payloads toward a miner, shows once it moves a miner's share
+  well past chance. A gateway that does it rarely stays under that line, and in exchange moves that
+  miner's share only a little. Because weights are a mean score, extra requests alone don't help a miner
+  anyway; they matter only together with crafted inputs, which still face the checker and the tests.
 - **Recognisable tests.** Canaries and mystery requests only work if they look like real traffic, so
-  a checker's `canary(seed)` must draw from the same kind of requests customers send. A mystery shopper
+  a checker's `canary(seed)` must draw from the same kind of requests customers send. The gateway
+  measures this continuously (`canary_realism` at `/v1/info`, see
+  [writing-checkers.md](writing-checkers.md)), but a simple classifier failing to tell them apart doesn't
+  prove that a determined miner can't. A mystery shopper
   must also be a customer the gateway can't single out: on a real network, the account that pays should
   not be traceable to the validator on chain.
 - **Lies with no payout.** A lie that earns nobody weight can't be caught from copies. One example is

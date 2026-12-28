@@ -79,3 +79,44 @@ export function fanoutChanges(receipts: Iterable<Pick<Receipt, 'request_id'> & P
   }
   return changes
 }
+
+export interface AssignmentShare { assigned: number; expected: number; variance: number }
+
+/**
+ * How often each miner was sent requests versus how often a fair assignment would pick it (k of the pool,
+ * each request). Every assignment can look valid on its own and the shares still be skewed: a gateway that
+ * decides which in-flight request gets which beacon value, or crafts self-paid payloads toward a miner,
+ * shifts how often a miner is picked. Only requests with 0 < k < pool size count.
+ */
+export function assignmentShares(receipts: Iterable<ReceiptRef>, eligible: Map<string, number>, graceMs: number): Map<string, AssignmentShare> {
+  const byRequest = new Map<string, { k: number; ts: number; called: Set<string> }>()
+  for (const r of receipts) {
+    const e = byRequest.get(r.request_id) ?? { k: r.fanout ?? 0, ts: Date.parse(r.ts), called: new Set<string>() }
+    e.called.add(r.miner_hotkey)
+    byRequest.set(r.request_id, e)
+  }
+  const shares = new Map<string, AssignmentShare>()
+  for (const req of byRequest.values()) {
+    const pool = new Set(req.called)
+    for (const [hk, seen] of eligible) if (req.ts >= seen + graceMs) pool.add(hk)
+    if (!(req.k > 0 && req.k < pool.size)) continue
+    const p = req.k / pool.size
+    for (const hk of pool) {
+      const s = shares.get(hk) ?? { assigned: 0, expected: 0, variance: 0 }
+      s.assigned += req.called.has(hk) ? 1 : 0; s.expected += p; s.variance += p * (1 - p)
+      shares.set(hk, s)
+    }
+  }
+  return shares
+}
+
+/** Miners picked far more or far less often than chance allows (|z| >= zLimit, with enough requests to tell). */
+export function skewedShares(shares: Map<string, AssignmentShare>, zLimit = 4.5, minExpected = 30): { miner: string; assigned: number; expected: number; z: number }[] {
+  const out: { miner: string; assigned: number; expected: number; z: number }[] = []
+  for (const [miner, s] of shares) {
+    if (s.expected < minExpected || s.variance <= 0) continue
+    const z = (s.assigned - s.expected) / Math.sqrt(s.variance)
+    if (Math.abs(z) >= zLimit) out.push({ miner, assigned: s.assigned, expected: Math.round(s.expected * 10) / 10, z: Math.round(z * 10) / 10 })
+  }
+  return out
+}

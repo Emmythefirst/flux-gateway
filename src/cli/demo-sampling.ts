@@ -3,7 +3,10 @@
 //   Gateway A: the subnet owner's (honest). The customer recomputes every assignment from the receipts.
 //   Gateway B: a second validator's service with a TEST-ONLY fault switch that always sends the request
 //              to one friendly miner, in place of a miner the assignment picked (steering).
-// The validator recomputes the assignments too, drops B, and sets weights from A. Fresh local chain.
+//   Gateway C: a third validator's service with a TEST-ONLY fault switch that pairs up in-flight requests
+//              and hands out its beacon values in whichever order leaves one good miner out more often.
+//              Every single assignment is valid; only how often each miner is picked gives it away.
+// The validator recomputes the assignments and their rates, drops B and C, and sets weights from A.
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, createWriteStream } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
@@ -42,14 +45,14 @@ export async function demoSampling(): Promise<boolean> {
   const t0 = Date.now()
   process.env.FLUX_HOME = join(process.env.FLUX_HOME ?? '.flux', 'demo')
   rmSync(fluxHome(), { recursive: true, force: true })
-  const homeA = fluxHome(), homeB = join(homeA, 'gateway-b')
-  const A = 'http://127.0.0.1:8080', B = 'http://127.0.0.1:8081'
+  const homeA = fluxHome(), homeB = join(homeA, 'gateway-b'), homeC = join(homeA, 'gateway-c')
+  const A = 'http://127.0.0.1:8080', B = 'http://127.0.0.1:8081', C = 'http://127.0.0.1:8082'
   const base = defaultConfig()
-  saveConfig({ ...base, gateway: { ...base.gateway, auditRate: 1, fanout: K }, validator: { ...base.validator, sampleRate: 1, intervalSec: 3, gateways: [A, B] } })
+  saveConfig({ ...base, gateway: { ...base.gateway, auditRate: 1, fanout: K, rateLimit: { capacity: 1000, refillPerSec: 100 } }, validator: { ...base.validator, sampleRate: 1, intervalSec: 3, gateways: [A, B, C] } })
   const cfg = loadConfig()
   await cryptoReady()
   say(c.bold(`Flux demo: four miners, each request to ${K} of them, picked by the payload and the gateway's beacon`))
-  say(c.dim('Gateway B runs with a TEST-ONLY fault switch (steer: always call one friendly miner). Detection uses only real receipts and chain state.'))
+  say(c.dim('Gateways B and C run with TEST-ONLY fault switches (steer: always call one friendly miner; reorder: pair requests to keep a miner out). Detection uses only real receipts and chain state.'))
   let api: Api | undefined, stack: Stack | undefined
   const extra: ReturnType<typeof spawn>[] = []
   try {
@@ -72,16 +75,22 @@ export async function demoSampling(): Promise<boolean> {
     cfg.minerAllowlist = minerKeys
     saveConfig(cfg)
 
-    // a second validator runs gateway B as its published service
-    const v = { cold: keyFromUri('//FluxValidator2'), hot: keyFromUri('//FluxValidator2/hot') }
-    await send(api, api.tx.utility.batchAll([api.tx.balances.transferKeepAlive(v.cold.address, 2000n * TAO), api.tx.balances.transferKeepAlive(v.hot.address, TAO)]), alice, 'fund v2')
-    await send(api, t.burnedRegister(netuid, v.hot.address), v.cold, 'register v2')
-    await send(api, t.addStake(v.hot.address, netuid, 1000n * TAO), v.cold, 'stake v2')
-    const v2uid = Number((await q.uids(netuid, v.hot.address)).unwrap().toString())
-    for (let i = 0; i < 120 && !((await q.validatorPermit(netuid)).toJSON() as boolean[])[v2uid]; i++) await waitBlocks(api, 5)
-    await send(api, t.setService(netuid, v.hot.address, `${B}/services.json`), v.cold, 'setService v2')
-    mkdirSync(homeB, { recursive: true })
-    writeFileSync(join(homeB, 'config.json'), JSON.stringify({ ...cfg, keys: { ...cfg.keys, validatorCold: '//FluxValidator2', validatorHot: '//FluxValidator2/hot', billing: '//FluxGatewayBilling2' }, service: { role: 'validator' }, gateway: { ...cfg.gateway, port: 8081, publicUrl: B }, validator: { ...cfg.validator, gateways: [B] } }, null, 2))
+    // two more validators run gateways B and C as their published services
+    async function serviceValidator(n: number, url: string, home: string, port: number) {
+      const v = { cold: keyFromUri(`//FluxValidator${n}`), hot: keyFromUri(`//FluxValidator${n}/hot`) }
+      await send(api!, api!.tx.utility.batchAll([api!.tx.balances.transferKeepAlive(v.cold.address, 2000n * TAO), api!.tx.balances.transferKeepAlive(v.hot.address, TAO)]), alice, `fund v${n}`)
+      await send(api!, t.burnedRegister(netuid, v.hot.address), v.cold, `register v${n}`)
+      await send(api!, t.addStake(v.hot.address, netuid, 1000n * TAO), v.cold, `stake v${n}`)
+      const uid = Number((await q.uids(netuid, v.hot.address)).unwrap().toString())
+      for (let i = 0; i < 120 && !((await q.validatorPermit(netuid)).toJSON() as boolean[])[uid]; i++) await waitBlocks(api!, 5)
+      await send(api!, t.setService(netuid, v.hot.address, `${url}/services.json`), v.cold, `setService v${n}`)
+      mkdirSync(home, { recursive: true })
+      writeFileSync(join(home, 'config.json'), JSON.stringify({ ...cfg, keys: { ...cfg.keys, validatorCold: `//FluxValidator${n}`, validatorHot: `//FluxValidator${n}/hot`, billing: `//FluxGatewayBilling${n}` }, service: { role: 'validator' }, gateway: { ...cfg.gateway, port, publicUrl: url }, validator: { ...cfg.validator, gateways: [url] } }, null, 2))
+      return uid
+    }
+    const v2uid = await serviceValidator(2, B, homeB, 8081)
+    const v3uid = await serviceValidator(3, C, homeC, 8082)
+    const victim = minerKeys[2] // a good miner that gateway C keeps out when it can
 
     stack = await startServices('files')
     const spawnLogged = (name: string, args: string[], env: Record<string, string>) => {
@@ -91,9 +100,10 @@ export async function demoSampling(): Promise<boolean> {
     }
     for (const m of EXTRA) spawnLogged(`miner-${m.uri.slice(2).toLowerCase()}`, ['src/miner/server.ts', m.mode, `${m.uri}/hot`, String(m.port)], { FLUX_HOME: homeA })
     spawnLogged('gateway-b', ['src/gateway/server.ts'], { FLUX_HOME: homeB, FLUX_FAULT: `steer:${friend}` })
+    spawnLogged('gateway-c', ['src/gateway/server.ts'], { FLUX_HOME: homeC, FLUX_FAULT: `reorder:${victim}` })
     const infoOf = (url: string) => until(async () => { const r = await fetch(`${url}/v1/info`); const j: any = r.ok ? await r.json() : undefined; return j?.miners?.length === 4 ? j : undefined }, 90_000)
-    const infoA: any = await infoOf(A), infoB: any = await infoOf(B)
-    if (!infoA || !infoB) throw new Error('a gateway did not start or does not see 4 miners; see logs/')
+    const infoA: any = await infoOf(A), infoB: any = await infoOf(B), infoC: any = await infoOf(C)
+    if (!infoA || !infoB || !infoC) throw new Error('a gateway did not start or does not see 4 miners; see logs/')
     const neurons = await metagraph(api, netuid)
     const uidOf = new Map(neurons.map(n => [n.hotkey, n.uid]))
     const vUid = uidOf.get(keyFromUri(cfg.keys.validatorHot).address)!
@@ -103,19 +113,19 @@ export async function demoSampling(): Promise<boolean> {
     const gwStatus = (url: string) => status()?.gateways?.find((g: any) => g.url === url)
 
     // ---- 1 ----
-    step(1, `Four miners serve one subnet; two gateways each send a request to ${K} of them`)
+    step(1, `Four miners serve one subnet; three gateways each send a request to ${K} of them`)
     const serving = neurons.filter(n => minerKeys.includes(n.hotkey) && n.axon)
     check(serving.length === 4, `4 miners serving on chain: good UIDs ${uids(goodSet)}, bad UIDs ${uids(minerKeys.filter(h => !goodSet.has(h)))}`)
     const owner = await ownerHotkey(api, netuid)
-    const tA = await trustedServiceHotkey(api, netuid, infoA.gateway_hotkey), tB = await trustedServiceHotkey(api, netuid, infoB.gateway_hotkey)
-    check(tA.ok && infoA.gateway_hotkey === owner && tB.ok && tB.role === 'validator', `gateway A signs as the subnet owner, gateway B as validator uid ${v2uid} (permit + published service)`)
-    check(infoA.fanout === K && infoB.fanout === K && /^[0-9a-f]{64}$/.test(infoA.beacon_tip) && /^[0-9a-f]{64}$/.test(infoB.beacon_tip), `both declare ${K} miners per request and publish a beacon tip (A: ${infoA.beacon_tip.slice(0, 12)}…)`)
+    const tA = await trustedServiceHotkey(api, netuid, infoA.gateway_hotkey), tB = await trustedServiceHotkey(api, netuid, infoB.gateway_hotkey), tC = await trustedServiceHotkey(api, netuid, infoC.gateway_hotkey)
+    check(tA.ok && infoA.gateway_hotkey === owner && tB.ok && tB.role === 'validator' && tC.ok && tC.role === 'validator', `gateway A signs as the subnet owner, gateways B and C as validators uid ${v2uid} and ${v3uid} (permit + published service)`)
+    check(infoA.fanout === K && infoB.fanout === K && infoC.fanout === K && /^[0-9a-f]{64}$/.test(infoA.beacon_tip) && /^[0-9a-f]{64}$/.test(infoB.beacon_tip), `all declare ${K} miners per request and publish a beacon tip (A: ${infoA.beacon_tip.slice(0, 12)}…)`)
 
     const customer = keyFromUri(cfg.keys.customer)
-    const keyA = createApiKey(openDb(dbPath()), customer.address).key, keyB = createApiKey(openDb(join(homeB, 'flux.db')), customer.address).key
-    await send(api, api.tx.utility.batchAll([infoA, infoB].map(i => api!.tx.balances.transferKeepAlive(i.billing_address, 2n * TAO))), customer, 'deposits')
+    const keyA = createApiKey(openDb(dbPath()), customer.address).key, keyB = createApiKey(openDb(join(homeB, 'flux.db')), customer.address).key, keyC = createApiKey(openDb(join(homeC, 'flux.db')), customer.address).key
+    await send(api, api.tx.utility.batchAll([[infoA, 2n], [infoB, 2n], [infoC, 6n]].map(([i, n]: any) => api!.tx.balances.transferKeepAlive(i.billing_address, n * TAO))), customer, 'deposits')
     const bal = async (url: string, key: string) => Number(((await fetch(`${url}/v1/balance`, { headers: { authorization: `Bearer ${key}` } }).then(r => r.json())) as any).remaining_tao)
-    await until(async () => ((await bal(A, keyA)) >= 1 && (await bal(B, keyB)) >= 1 ? true : undefined), 90_000)
+    await until(async () => ((await bal(A, keyA)) >= 1 && (await bal(B, keyB)) >= 1 && (await bal(C, keyC)) >= 5 ? true : undefined), 90_000)
     await until(async () => (status() ? true : undefined), 60_000)
     await sleep(22_000) // miners must be seen serving for the validator's grace period before they're expected
     const post = async (url: string, key: string) => {
@@ -151,7 +161,7 @@ export async function demoSampling(): Promise<boolean> {
     check([...load.values()].every(n => n > 0), `the work spread over all four miners: ${[...load].map(([h, n]) => `UID ${uidOf.get(h)} ${n}`).join(', ')} (${paidA} of ${N} paid: a request assigned only bad miners has no passing answer and costs nothing)`)
 
     // ---- 3 ----
-    step(3, 'Gateway B steers work to a friendly miner')
+    step(3, 'Gateway B steers work to a friendly miner; gateway C reorders requests to keep a good miner out')
     let steered = 0, sent = 0
     while (steered < 3 && sent < 20) {
       const r = await post(B, keyB); sent++
@@ -161,11 +171,25 @@ export async function demoSampling(): Promise<boolean> {
       if (!expected.includes(friend) && r.receipts.some(x => x.miner_hotkey === friend)) steered++
     }
     check(steered >= 3, `${sent} requests via B: in ${steered} of them B's own signed receipts show it called UID ${uidOf.get(friend)}, which the assignment didn't pick, instead of a miner it did`)
+    let validC = 0, victimHits = 0
+    const NC = 400
+    for (let i = 0; i < NC; i += 2) {
+      for (const r of await Promise.all([post(C, keyC), post(C, keyC)])) { // two in flight at once
+        const rc = r.receipts[0]
+        if (!rc) continue
+        const expected = assignMiners(assignmentSeed(rc.content_sha256, rc.beacon_value), minerKeys, K), called = r.receipts.map(x => x.miner_hotkey)
+        if (called.length === K && expected.every(h => called.includes(h))) validC++
+        if (called.includes(victim)) victimHits++
+      }
+    }
+    check(validC === NC && victimHits < NC * 0.42, `${NC} requests via C, two at a time: all ${validC} went to exactly their assigned miners, yet UID ${uidOf.get(victim)} got ${victimHits} of them where chance gives ~${NC / 2}: C chose which request got which beacon value`)
 
     // ---- 4 ----
     step(4, 'The validator recomputes the assignments, drops B, and rewards from A')
     const caught = await until(async () => { const b = gwStatus(B); return b && b.trusted === false && /weren't assigned|starving/.test(b.reason) ? b : undefined }, 150_000)
     check(!!caught, `gateway B distrusted: ${caught?.reason ?? gwStatus(B)?.reason ?? 'no verdict'}`)
+    const caughtC = await until(async () => { const x = gwStatus(C); return x && x.trusted === false && /chance doesn't explain/.test(x.reason) ? x : undefined }, 180_000)
+    check(!!caughtC, `gateway C distrusted: ${caughtC?.reason ?? gwStatus(C)?.reason ?? 'no verdict'}`)
     const a = gwStatus(A)
     check(!!a && a.trusted === true && a.beaconGaps === 0 && a.fanoutChanges === 0, `gateway A trusted: ${a?.reason ?? 'no verdict'} (beacon gaps ${a?.beaconGaps}, fanout changes ${a?.fanoutChanges})`)
     const set = await until(async () => {
@@ -174,7 +198,7 @@ export async function demoSampling(): Promise<boolean> {
       return lu > paidBlock && s?.trustedGateways?.length === 1 && s.trustedGateways[0] === A ? s : undefined
     }, 240_000)
     const fromA: Receipt[] = ((await fetch(`${A}/v1/receipts?after=0&limit=500`).then(r => r.json())) as any).receipts.filter((r: Receipt) => verifyReceipt(r, infoA.gateway_hotkey, genesis).ok)
-    const expected = weightsFromReceipts(fromA, uidOf, new Set([owner, keyFromUri(cfg.keys.validatorHot).address, infoB.gateway_hotkey]), paymentWeightsFor(cfg.network, cfg.validator.paymentWeights))
+    const expected = weightsFromReceipts(fromA, uidOf, new Set([owner, keyFromUri(cfg.keys.validatorHot).address, infoB.gateway_hotkey, infoC.gateway_hotkey]), paymentWeightsFor(cfg.network, cfg.validator.paymentWeights))
     const onChain = (await q.weights(netuid, vUid)).toJSON() as [number, number][]
     const nz = (rows: [number, number][]) => JSON.stringify(rows.filter(([, w]) => w > 0))
     const good = onChain.filter(([u, w]) => w > 0 && goodSet.has(neurons.find(n => n.uid === u)?.hotkey ?? '')).length

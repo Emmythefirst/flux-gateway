@@ -34,6 +34,9 @@ export interface FluxConfig {
     paymentWeights?: { gamma: number; transfer: number }
     /** Gateways whose receipts this validator scores from (each trusted separately). Default: the local gateway. */
     gateways?: string[]
+    /** Proven misbehaviour (starving, steering, withholding, phantom failures, beacon or fanout games, skewed
+     *  assignment rates) keeps a gateway distrusted at least this long after it was last seen. Default 3600. */
+    distrustHoldSec?: number
     /** Mystery shopping (core/mystery.ts): buy a known-answer request from each listed gateway every `everySec`,
      *  as an ordinary customer. `keys` maps a gateway URL to an API key bought there like any customer's. */
     mystery?: { everySec: number; keys: Record<string, string> }
