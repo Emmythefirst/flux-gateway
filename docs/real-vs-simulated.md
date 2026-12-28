@@ -121,11 +121,24 @@ receipt is a phantom. It doesn't count, and phantoms affecting a miner in 3 requ
 gateway. A failed-call receipt with no evidence either way is simply left out. The multi-gateway demo
 runs a gateway that does exactly this, and it is caught.
 
-**Lying about scores.** Validators re-check answers themselves, from raw bodies the gateway keeps for
-audit, matched to the receipts' hashes. They also compare the receipts' view of each miner with their
-own hidden tests (tolerance 0.5).
+**Lying about scores.** Validators re-check answers themselves, in two ways, and also compare the
+receipts' view of each miner with their own hidden tests (tolerance 0.5).
 
-Which requests are re-checked is decided after the fact, by the chain. The hash of the block 60 blocks
+**Every request, from the miners' own copies.** Each miner keeps a copy of every request it was sent and
+the answer it gave, for 10 minutes, served only to permitted validators. A copy counts only if it
+matches the hashes in the gateway's signed receipt, so a miner can't frame an honest gateway with a
+doctored one. The validator re-runs the checker on every request, paid or not, and any verdict that
+differs from the receipt is a failed audit. A gateway therefore can't lie about an honest miner's answer
+even once. In the multi-gateway demo, gateway E records the best miner's good answers as failed. The
+customer gets nothing and pays nothing, so no sample would ever look at those requests, but the miner's
+copies catch it.
+
+A miner that colludes with the gateway can withhold its copies, so lies that *favour* a miner are left to
+the second way and to the hidden tests. Checkers that compare answers (consensus) need every miner's
+copy of a request.
+
+**A sample, from the gateway's own store.** Which requests are re-checked is decided after the fact,
+by the chain. The hash of the block 60 blocks
 after the receipt's block (about 15 s locally; 3 blocks, about 36 s, elsewhere) picks the sample. The
 gateway keeps bodies only for that sample (`gateway.auditRate`, default 20%) and deletes the rest as
 soon as the sample is decided. When it answers, it can't know which requests will be audited, so it
@@ -189,9 +202,10 @@ access to the miners and the gateway.
 - **Leaked canaries.** Canaries only help while miners can't tell them from customer requests. A gateway
   that tells a friendly miner which requests are canaries is colluding with it, and canaries can't
   detect that.
-- **Rare lies.** Audits are a sample. A gateway that lies about a few requests is caught with
-  probability `auditRate` for each one, so it is caught after about `1 / auditRate` lies on average,
-  not on the first.
+- **Rare lies in a miner's favour.** Lies against a miner are caught on every request from the miner's
+  copies. Lies that favour a colluding miner (it keeps quiet) are caught only by the sampled audit, with
+  probability `auditRate` each, so after about `1 / auditRate` such lies on average, or by the hidden
+  tests once they add up.
 - **Customer data held.** The sampled share of request and response bodies is kept for up to an hour
   (`gateway.auditRetentionSec`, or 0 to keep none and fail every audit). The rest is deleted within
   seconds.

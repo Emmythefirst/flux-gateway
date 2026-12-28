@@ -22,13 +22,13 @@ import { verifyReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Recei
 import { weightsFromReceipts, crossCheck, means, tallyReceipts, paymentWeightsFor, type ScoreTally } from '../core/weights.ts'
 import { findGaps, retryMissing, WithholdingTracker, type MinerLogEntry } from '../core/minerlog.ts'
 import { CoverageTracker, DEFAULT_COVERAGE_POLICY } from '../core/coverage.ts'
-import { findAssignmentGaps, assignmentSeed, contentSha256, fanoutChanges } from '../core/assignment.ts'
+import { findAssignmentGaps, assignmentSeed, fanoutChanges } from '../core/assignment.ts'
 import { BeaconVerifier } from '../core/beacon.ts'
 import { judgeFailures, type Observation } from '../core/failures.ts'
 import { auditTiming, isSampled, checkReceiptBlock } from '../core/audit-sample.ts'
 import { invoiceChecker } from '../examples/invoice/checker.ts'
-import { runChecker, judgeCanary } from '../checker/types.ts'
 import { reliabilityAt, requestBody } from '../core/reliability.ts'
+import { recheck } from '../core/recheck.ts'
 import { generateInvoice } from '../examples/invoice/invoice.ts'
 
 const cfg = loadConfig()
@@ -48,6 +48,8 @@ const blockTime = async (n: number) => { let t = blockTimes.get(n); if (t === un
 const WINDOW = 500
 const WITHHOLD_GRACE_MS = 15_000
 const MAX_FANOUT_CHANGES = 2 // a config change or two; more is choosing k per request (also: beacon chains dropped)
+const MINER_COPY_DELAY_MS = 3_000      // let the receipt and the miner's copy both settle
+const MINER_COPY_MAX_AGE_MS = 300_000  // miners keep copies 10 min; stay well inside that
 const MAX_BEACON_GAPS = 3    // a crash can burn an index; skipping on purpose burns many
 const myHiddenIds = new Set<string>() // our own hidden-test requests, never counted as gateway calls
 const hidden = new Map<string, ScoreTally>()
@@ -65,6 +67,8 @@ class Gateway {
   all: Receipt[] = []                    // every verified receipt kept for coverage (bounded)
   published: Pick<Receipt, 'request_id' | 'miner_hotkey' | 'request_sha256'>[] = []
   audited = new Set<string>()
+  minerChecked = new Set<string>()       // requests re-checked from the miners' own copies
+  minerCheckedCount = 0
   auditRate: number | null = null        // share of requests whose bodies it says it keeps (from /v1/info)
   disagreements = 0                      // failed audits: wrong verdicts, missing bodies, backdated blocks
   auditFailures: { request_id: string; why: string }[] = []
@@ -109,33 +113,16 @@ async function auditOne(g: Gateway, r: Receipt, ours: Receipt[]): Promise<'agree
   if (res?.status === 404) return 'missing'
   if (!res?.ok) return 'unreachable'
   const a: any = await res.json()
-  if (sha256Hex(a.request_body ?? '') !== r.request_sha256) return 'disagree'
-  const request = { text: JSON.parse(a.request_body).text }
-  if (contentSha256(request) !== r.content_sha256) return 'disagree' // the assignment seed must be the customer's real payload
-  // re-run the owner's checker over the same answers, the same way the gateway did (all at once)
-  const answered = ours.filter(rec => rec.status === 'ok')
-  const answers: unknown[] = []
-  for (const rec of answered) {
-    const body = a.responses?.[rec.miner_hotkey]
-    if (typeof body !== 'string' || sha256Hex(body) !== rec.response_sha256) return 'disagree'
-    try { answers.push(JSON.parse(body)) } catch { answers.push(undefined) }
-  }
-  if (r.canary_seed != null) {
-    // a canary: judge each answer against the answer its seed generates
-    const canary = invoiceChecker.canary!(r.canary_seed)
-    for (const [i, rec] of answered.entries()) {
-      const expect = judgeCanary(canary, answers[i] as any)
-      if (expect.pass !== rec.pass || Math.abs(expect.score - rec.score) > 1e-6) return 'disagree'
-    }
-    return 'agree'
-  }
-  // the same vote weights the gateway used (each miner's canary record before this receipt's ts)
-  const mine = await runChecker(invoiceChecker as any, request, answers, weightsFor(g, answered))
-  for (const [i, rec] of answered.entries()) {
-    const expect = answers[i] === undefined ? { pass: false, score: 0 } : mine[i]
-    if (expect.pass !== rec.pass || Math.abs(expect.score - rec.score) > 1e-6) return 'disagree'
-  }
-  return 'agree'
+  const v = await recheck(invoiceChecker, ours, a.request_body, a.responses ?? {}, rs => weightsFor(g, rs), 'gateway')
+  return v.verdict === 'agree' ? 'agree' : 'disagree'
+}
+
+/** The miners' own copies of requests they were sent and answers they gave (kept a few minutes). */
+async function minerCopies(m: Neuron, ids: string[]): Promise<Record<string, { request: string; response: string }>> {
+  const target = `/copies?ids=${ids.map(encodeURIComponent).join(',')}`
+  const res = await fetch(`http://${m.axon!.ip}:${m.axon!.port}${target}`, { headers: btSign(me, { method: 'GET', target, body: new Uint8Array(), receiver: m.hotkey }), signal: AbortSignal.timeout(cfg.gateway.minerTimeoutMs) }).catch(() => null)
+  if (!res?.ok) return {}
+  return ((await res.json()) as any).copies ?? {}
 }
 
 async function hiddenTest(m: Neuron): Promise<{ score: number; reason: string; reached: boolean }> {
@@ -214,6 +201,35 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     else fail(id, verdict === 'missing' ? 'sampled for audit but its bodies are gone' : 'bodies or verdicts differ from the receipts')
   }
 
+  // 2b. every other request: re-check from the miners' own copies (not a sample; see core/recheck.ts)
+  const byMinerIds = new Map<string, string[]>()
+  const due: [string, Receipt[]][] = []
+  for (const [id, rs] of byReq) {
+    if (g.minerChecked.has(id)) continue
+    const age = Date.now() - Date.parse(rs[0].ts)
+    if (age < MINER_COPY_DELAY_MS || age > MINER_COPY_MAX_AGE_MS) continue // paid or not: refusing a good answer is a lie too
+    due.push([id, rs])
+    for (const x of rs) if (x.status === 'ok') byMinerIds.set(x.miner_hotkey, [...(byMinerIds.get(x.miner_hotkey) ?? []), id])
+  }
+  const copies = new Map<string, Record<string, { request: string; response: string }>>() // miner -> id -> copy
+  for (const [hk, ids] of byMinerIds) {
+    const m = miners.find(n => n.hotkey === hk)
+    if (!m?.axon) continue
+    const got: Record<string, { request: string; response: string }> = {}
+    for (let i = 0; i < ids.length; i += 50) Object.assign(got, await minerCopies(m, ids.slice(i, i + 50)))
+    copies.set(hk, got)
+  }
+  for (const [id, rs] of due) {
+    g.minerChecked.add(id)
+    const okRs = rs.filter(x => x.status === 'ok')
+    const req = okRs.map(x => copies.get(x.miner_hotkey)?.[id]?.request).find(b => typeof b === 'string' && sha256Hex(b) === rs[0].request_sha256)
+    const responses = Object.fromEntries(okRs.map(x => [x.miner_hotkey, copies.get(x.miner_hotkey)?.[id]?.response]))
+    const v = await recheck(invoiceChecker, rs, req, responses, x => weightsFor(g, x), 'miners')
+    if (v.verdict === 'incomplete') continue
+    g.minerCheckedCount++
+    if (v.verdict === 'disagree') fail(id, v.why)
+  }
+
   // 3. withholding: calls each miner proves this gateway made vs receipts it published (with retries)
   const gaps: any[] = []
   for (const m of miners) {
@@ -278,7 +294,7 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     ...status, trusted: problems.length === 0, reason: problems.join('; ') || 'all checks passed',
     gatewayDisagreements: g.disagreements, auditFailures: g.auditFailures, auditRate: g.auditRate, crossCheckMismatches: mismatches, rejectedReceipts: g.rejected,
     verifiedReceipts: g.window.length, receiptIds: [...new Set(g.window.map(r => r.request_id))],
-    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, steered, fanout: g.all.at(-1)?.fanout ?? null, fanoutChanges: kChanges, beaconGaps, beaconDropped, canaries: new Set(g.canaries.map(c => c.request_id)).size,
+    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, steered, fanout: g.all.at(-1)?.fanout ?? null, fanoutChanges: kChanges, minerChecked: g.minerCheckedCount, beaconGaps, beaconDropped, canaries: new Set(g.canaries.map(c => c.request_id)).size,
     reliability: Object.fromEntries(miners.map(m => [uidOf.get(m.hotkey), Math.round(reliabilityAt(g.canaries, m.hotkey, Date.now()) * 1000) / 1000])), phantom, failureReceiptsCounted: judged.counted, failureReceiptsExcluded: judged.excluded.size,
   }
 }

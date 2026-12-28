@@ -7,6 +7,8 @@
 // permitted validators so they can catch a gateway that withholds receipts.
 //   POST /extract   the task
 //   GET  /log?after=<seq>   this miner's log (btauth/1 from a permitted validator)
+//   GET  /copies?ids=a,b    its own copies of those requests and its answers, kept 10 minutes (validators
+//                           re-check every receipt about this miner from them, not just a sample)
 import { createServer, type IncomingMessage } from 'node:http'
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -56,6 +58,11 @@ function record(e: Omit<MinerLogEntry, 'seq'>) {
   appendFileSync(logFile, JSON.stringify(entry) + '\n')
 }
 
+// ---- copies of what it was sent and what it answered, so validators can re-check any receipt about it ----
+const COPY_RETENTION_MS = 10 * 60_000
+const copies = new Map<string, { request: string; response: string; at: number }>()
+setInterval(() => { const cut = Date.now() - COPY_RETENTION_MS; for (const [k, v] of copies) if (v.at < cut) copies.delete(k) }, 30_000).unref()
+
 function extract(text: string): Invoice {
   const inv = parseInvoice(text)
   if (mode === 'bad' && inv.line_items.length > 1) inv.line_items.pop() // the deliberate mistake
@@ -81,6 +88,14 @@ createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ miner: me.address, entries, next: entries.at(-1)?.seq ?? after }))
       return
     }
+    if (req.method === 'GET' && url.pathname === '/copies') {
+      try { verify(req.headers, new Uint8Array(), { method: 'GET', target: req.url!, self: me.address, trustedScheme: hk => (validators.has(hk) ? 'sr25519' : undefined), nonceStore: nonces }) }
+      catch (e) { res.writeHead(e instanceof AuthError ? 401 : 400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: (e as Error).message })); return }
+      const ids = (url.searchParams.get('ids') ?? '').split(',').filter(Boolean).slice(0, 50)
+      const out = Object.fromEntries(ids.flatMap(id => { const c = copies.get(id); return c ? [[id, { request: c.request, response: c.response }]] : [] }))
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ miner: me.address, copies: out }))
+      return
+    }
     if (req.method !== 'POST' || url.pathname !== '/extract') { res.writeHead(404).end(); return }
     const body = await readBody(req)
     let caller: string
@@ -97,6 +112,7 @@ createServer(async (req, res) => {
     const responseSha = sha256Hex(out)
     const sig = u8aToHex(me.sign(minerResponseMessage(request_id, responseSha, caller)))
     record({ request_id, caller, miner: me.address, method: 'POST', target: req.url!, nonce: lower(req.headers, 'x-bittensor-nonce'), request_sha256: sha256Hex(body), request_signature: lower(req.headers, 'x-bittensor-signature'), response_sha256: responseSha, at: Date.now() })
+    copies.set(request_id, { request: body.toString('utf8'), response: out.toString('utf8'), at: Date.now() })
     res.writeHead(200, { 'content-type': 'application/json', [MINER_SIGNATURE_HEADER]: sig }).end(out)
     console.log(`answered ${request_id} for ${caller.slice(0, 8)}… (${mode})`)
   } catch (e) {

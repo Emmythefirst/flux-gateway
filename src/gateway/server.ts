@@ -66,12 +66,13 @@ const miners = () => neurons.filter(n => n.axon && n.hotkey !== gateway.address 
 //   FLUX_FAULT=withhold:<miner hotkey>  call it, but publish no receipt for it (withholding)
 //   FLUX_FAULT=fake-timeout:<hotkey>  never call that miner, but sign a "timeout" receipt for it
 //   FLUX_FAULT=steer:<hotkey>         always send that miner the request, in place of an assigned one
+//   FLUX_FAULT=misscore:<hotkey>      record that miner's passing answers as failed (a lie against it)
 //   FLUX_FAULT=drop-bodies            claim to keep bodies for audit, but delete them all once the sample is decided
 const dropBodies = process.env.FLUX_FAULT === 'drop-bodies'
-const fault = /^(skip|withhold|fake-timeout|steer):(\w{46,48})$/.exec(process.env.FLUX_FAULT ?? '')
-if (process.env.FLUX_FAULT && !fault && !dropBodies) throw new Error('FLUX_FAULT must be skip:<hotkey>, withhold:<hotkey>, fake-timeout:<hotkey>, steer:<hotkey> or drop-bodies')
+const fault = /^(skip|withhold|fake-timeout|steer|misscore):(\w{46,48})$/.exec(process.env.FLUX_FAULT ?? '')
+if (process.env.FLUX_FAULT && !fault && !dropBodies) throw new Error('FLUX_FAULT must be skip:<hotkey>, withhold:<hotkey>, fake-timeout:<hotkey>, steer:<hotkey>, misscore:<hotkey> or drop-bodies')
 if (dropBodies) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will delete every body it should keep for audit !!!`)
-if (fault) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will ${({ skip: 'never call', withhold: 'withhold receipts for', 'fake-timeout': 'sign fake timeout receipts for', steer: 'send every request to' } as Record<string, string>)[fault[1]]} miner ${fault[2]} !!!`)
+if (fault) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will ${({ skip: 'never call', withhold: 'withhold receipts for', 'fake-timeout': 'sign fake timeout receipts for', steer: 'send every request to', misscore: 'record failing scores for' } as Record<string, string>)[fault[1]]} miner ${fault[2]} !!!`)
 
 // ---- sampled retention: bodies are kept only for requests a LATER block's hash picks for audit ----
 // Each receipt names the best block at signing; once block + delay is final, its hash decides which
@@ -215,6 +216,7 @@ async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?
   const weights = answered.map(r => reliabilityAt(canaries, r.miner.hotkey, Date.parse(ts)))
   const verdicts = await runChecker(checker, request, answered.map(r => r.answer), { weights })
   answered.forEach((r, i) => { r.check = r.answer === undefined ? { pass: false, score: 0, reason: 'response is not JSON' } : verdicts[i] })
+  if (fault?.[1] === 'misscore') for (const r of answered) if (r.miner.hotkey === fault[2] && r.check.pass) r.check = { pass: false, score: 0, reason: 'line items do not add up' }
   const winner = results.filter(r => r.check.pass).sort((a, b) => b.check.score - a.check.score || a.latency - b.latency)[0]
   const paid = !!winner
   if (paid) settle(db, key.customer_address, price); else refund(db, key.customer_address, price)

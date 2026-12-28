@@ -29,9 +29,9 @@ npm run flux -- demo                  # paid with test TAO and an API key
 npm run flux -- demo --gamma          # paid with gamma by a customer using the official btcli (run `npm run py:setup` once)
 npm run flux -- demo --commit-reveal  # with commit-reveal on, as CI runs it (needs live drand)
 npm run flux -- demo --hosted         # Flux as a validator's service on a subnet another team owns
-npm run flux -- demo --multi          # four gateways: one starves the best miner, one fakes failures, one deletes audit data; all caught
+npm run flux -- demo --multi          # five gateways: starving a miner, faking failures, deleting audit data, lying about scores; all caught
 npm run flux -- demo --sampling       # four miners, two per request, picked by the payload and a beacon; a steering gateway is caught
-npm test                              # 101 unit tests, including parity with the official Python SDK
+npm test                              # 107 unit tests, including parity with the official Python SDK
 ```
 
 Ports used: 9944/9945 (chain), 8080 (gateway and dashboard), 8091/8092 (miners), and for `--multi`
@@ -58,7 +58,8 @@ local chain container, keeps its state in `.flux/demo/`, and exits non-zero if a
    chain). It can score from **several gateways**, trusting each separately. A gateway is dropped if
    any check fails:
    - its signer isn't allowed by the chain
-   - a re-check of the requests a later block sampled disagrees, or their bodies are gone
+   - a re-check disagrees: of any request, from the miners' own copies, or of the requests a later
+     block sampled, from the gateway's store (or those bodies are gone)
    - miners' own call logs show withheld receipts
    - its receipts show it left out an assigned miner (starvation), or called one that wasn't (steering)
    - it claims miners failed calls they never received
