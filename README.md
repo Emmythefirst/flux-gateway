@@ -19,7 +19,7 @@ local chain image.
 ```bash
 npm install
 npm run flux -- start        # local chain, subnet, 2 miners, gateway, validator; dashboard at http://localhost:8080/
-npm run flux -- request      # in a second terminal: send a real invoice and watch it on the dashboard
+npm run flux -- request      # in a second terminal: send a real invoice (paid with a prepaid token) and watch it on the dashboard
 ```
 
 Or check the whole loop in one command, with PASS/FAIL for each step (about 2 minutes, fresh chain):

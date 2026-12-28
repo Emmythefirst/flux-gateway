@@ -83,6 +83,8 @@ async function start() {
 
 /** Send one real invoice into a RUNNING stack (`flux start`) as the local dev customer, so you can
  *  watch it on the dashboard. First use: creates an API key and deposits 1 test TAO on chain.
+ *  Pays with a prepaid, blind-signed token (bought 5 at a time with the API key, kept in tokens.json), so
+ *  the gateway can't link the request to the account; --api-key pays with the key directly.
  *  --junk sends text that isn't an invoice (no miner can answer; not charged). LOCAL CHAIN ONLY. */
 async function request() {
   const cfg = loadConfig()
@@ -96,7 +98,8 @@ async function request() {
   if (!key || !lookupApiKey(db, key)) { key = createApiKey(db, keyFromUri(cfg.keys.customer).address).key; writeFileSync(keyFile, key + '\n', { mode: 0o600 }) }
   const auth = { authorization: `Bearer ${key}` }
   const balance = async () => Number(((await fetch(`${gw}/v1/balance`, { headers: auth }).then(r => r.json())) as any).remaining_tao)
-  if ((await balance()) < cfg.gateway.priceRao / 1e9) {
+  const useKey = args.includes('--api-key')
+  if ((await balance()) < (useKey ? 1 : 5) * cfg.gateway.priceRao / 1e9) {
     const api = await connect(cfg.ws)
     await send(api, api.tx.balances.transferKeepAlive(info.billing_address, 1n * TAO), keyFromUri(cfg.keys.customer), 'deposit')
     await api.disconnect()
@@ -104,8 +107,23 @@ async function request() {
     for (let i = 0; i < 120 && (await balance()) < 1; i++) await new Promise(r => setTimeout(r, 500))
   }
   const text = args.includes('--junk') ? 'Hello, could you check my order status?' : generateInvoice(Math.floor(Math.random() * 1e9)).request.text
-  const res = await fetch(`${gw}/v1/extract`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ text }) })
+  // prepaid tokens (bearer secrets: kept in FLUX_HOME, readable only by you)
+  const tokFile = join(fluxHome(), 'tokens.json')
+  const tokens: Record<string, string[]> = existsSync(tokFile) ? JSON.parse(readFileSync(tokFile, 'utf8')) : {}
+  let payWith = auth.authorization, token: string | undefined
+  if (!useKey) {
+    const mine = tokens[gw] ?? []
+    if (!mine.length) {
+      const { buyTokens } = await import('../client/tokens.ts')
+      mine.push(...(await buyTokens(gw, key, 5)).map(t => t.header))
+      say(c.dim("bought 5 prepaid tokens (blind-signed: the gateway can't link the requests they pay for to your account)"))
+    }
+    token = mine.shift()!; payWith = token; tokens[gw] = mine
+    writeFileSync(tokFile, JSON.stringify(tokens), { mode: 0o600 })
+  }
+  const res = await fetch(`${gw}/v1/extract`, { method: 'POST', headers: { authorization: payWith, 'content-type': 'application/json' }, body: JSON.stringify({ text }) })
   const out: any = await res.json()
+  if (token && res.status === 502) { tokens[gw] = [token, ...(tokens[gw] ?? [])]; writeFileSync(tokFile, JSON.stringify(tokens), { mode: 0o600 }) } // not used up
   // check what we were served: the receipt's hash, the miner's signature, and the public checker's verdict
   if (res.status === 200) {
     const { checkServed } = await import('../client/verify.ts'), { checkerFor } = await import('../checker/registry.ts')
@@ -120,7 +138,7 @@ async function request() {
     }
   }
   for (const r of out.receipts ?? []) say(`  UID ${r.miner_uid}  ${r.pass ? c.green('PASS') : c.red('FAIL')}  ${r.reason}`)
-  say(res.status === 200 ? `answered by UID ${out.miner_uid}; charged ${out.charged_tao} TAO; balance ${await balance()} TAO` : `${res.status} ${out.error} (not charged)`)
+  say(res.status === 200 ? `answered by UID ${out.miner_uid}; ${token ? `paid with a prepaid token (${tokens[gw].length} left)` : `charged ${out.charged_tao} TAO`}; balance ${await balance()} TAO` : `${res.status} ${out.error} (not charged${token ? '; the token is kept' : ''})`)
   say(c.dim(`dashboard: ${gw}/#${out.request_id}`))
 }
 
@@ -131,5 +149,5 @@ async function key(addr: string) {
 }
 
 const cmds: Record<string, () => Promise<unknown>> = { init, setup, start, request, demo: () => (args.includes('--multi') ? demoMulti() : args.includes('--sampling') ? demoSampling() : args.includes('--consensus') ? demoConsensus() : demo(args.includes('--gamma') ? 'gamma' : 'tao', { commitReveal: args.includes('--commit-reveal'), hosted: args.includes('--hosted') })), key: () => key(args[0]) }
-if (!cmds[cmd]) { say('usage: flux init [--network test --netuid N --public-url URL] | setup [--stake TAO] | start | request [--junk] | demo [--gamma] [--commit-reveal] [--hosted] [--multi] [--sampling] [--consensus] | key <customer-ss58>'); process.exit(1) }
+if (!cmds[cmd]) { say('usage: flux init [--network test --netuid N --public-url URL] | setup [--stake TAO] | start | request [--junk] [--api-key] | demo [--gamma] [--commit-reveal] [--hosted] [--multi] [--sampling] [--consensus] | key <customer-ss58>'); process.exit(1) }
 cmds[cmd]().then(r => { if (cmd !== 'start') process.exit(cmd === 'demo' && r === false ? 1 : 0) }, e => { console.error(c.red(`error: ${e.message}`)); process.exit(1) })

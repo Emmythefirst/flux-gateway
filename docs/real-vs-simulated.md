@@ -207,24 +207,29 @@ the good miner at 0.955 and the bad one at 0.045.
 
 **Leaking canaries, and mystery shopping.** A gateway that tells a friendly miner which requests are
 canaries makes that miner look reliable. So validators also shop: they buy requests whose answer they
-know (the checker's `canary(seed)`) from each gateway, as an ordinary customer with an ordinary API key
-(`validator.mystery`). Neither the gateway nor the miners can tell those requests from real traffic.
+know (the checker's `canary(seed)`) from each gateway, as an ordinary customer (`validator.mystery`). Neither the gateway nor the miners can tell those requests from real traffic.
 
-The shopper pays with **prepaid tokens**, which customers can use too (`src/client/tokens.ts`):
+From each purchase:
+- **How right the returned answer is** goes into the same record as the validator's hidden tests,
+  which every gateway's receipts must agree with.
+- **The gateway's verdict on the answer** must be the checker's verdict, and its receipts must
+  verify. Anything else is a failed audit.
+
+The shopper pays with **prepaid tokens**, and so do ordinary customers by default (`flux request`, and
+`src/client/tokens.ts`):
 - **Buying:** a customer pays for a batch of tokens from its account. The gateway signs them *blinded*
   (RSA blind signatures, as in RFC 9474), so it never sees the tokens it signed.
 - **Spending:** each token pays for one request, `Authorization: Token <t>.<sig>`. The gateway checks
   its own signature but can't tell which purchase a token came from. A request with no passing answer
   doesn't use up its token.
+- **Timing:** the shopper buys batches of a random size (8 to 16), never on the tick it spends. It spends
+  at random intervals around `everySec`, so a purchase and the requests it pays for can't be paired up
+  by timing.
 
-So the gateway learns that the shopper's account bought ten tokens, not which requests they paid for.
+So the gateway learns that the shopper's account bought some tokens, not which requests they paid for.
 In `flux demo --consensus`, gateway A's records show every token-paid request and none under the
 shopper's account. One key per payment kind keeps payment weighting intact: a token proves whether
 transfer or gamma backs it.
-- **How right the returned answer is** goes into the same record as the validator's hidden tests,
-  which every gateway's receipts must agree with.
-- **The gateway's verdict on the answer** must be the checker's verdict, and its receipts must
-  verify. Anything else is a failed audit.
 
 Miners can recognise the validator's direct hidden tests, because the validator signs them. So once a
 miner has 3 or more mystery results, the receipts are compared with those instead.
@@ -279,9 +284,9 @@ access to the miners and the gateway.
   measures this continuously (`canary_realism` at `/v1/info`, see
   [writing-checkers.md](writing-checkers.md)), but a simple classifier failing to tell them apart doesn't
   prove that a determined miner can't. Tokens hide which requests
-  a shopper paid for, but only among other token users. A gateway with few of them, or one that spots a
-  purchase followed closely by the requests, can still guess. The account that buys the tokens is
-  visible to the gateway, and on chain its funding can be traced, so it shouldn't be the validator's own.
+  a shopper paid for among all token users, and Flux's own client uses them by default. A gateway with
+  very few customers can still guess. The account that buys the tokens is visible to the gateway, and on
+  chain its funding can be traced, so it shouldn't be the validator's own.
 - **Wrong answers served under a consensus checker.** A customer can prove a wrong answer was called
   right only when the checker judges one answer at a time. Under a consensus checker, that lie is left
   to the sampled audit, the miners' copies (if every miner shows its copy) and mystery shopping.

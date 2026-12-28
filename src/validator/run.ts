@@ -89,6 +89,7 @@ class Gateway {
   canaries: Receipt[] = []               // its canary receipts: each miner's vote weight comes from these
   mystery = { sent: 0, answered: 0, truthSum: 0, lastAt: 0, withTokens: 0 } // our own known-answer purchases from it
   tokens: Token[] = []                   // prepaid, blind-signed: the gateway can't link them to our account
+  tokensOk: boolean | undefined = undefined // does it sell tokens? false only if it doesn't (then: API key)
   rejected = 0
   withholding = new WithholdingTracker()
   coverage = new CoverageTracker()
@@ -401,12 +402,22 @@ async function tick() {
   // mystery shopping: known-answer requests bought from each gateway like any customer (core/mystery.ts)
   for (const g of gateways) {
     const key = cfg.validator.mystery?.keys?.[g.url]
-    if (!key || !g.hotkey || !checker.canary || Date.now() - g.mystery.lastAt < cfg.validator.mystery!.everySec * 1000) continue
-    g.mystery.lastAt = Date.now()
+    if (!key || !g.hotkey || !checker.canary) continue
+    // pay with prepaid tokens when the gateway sells them. Buy them on a tick we don't spend, in batches of a
+    // random size, and spend at random intervals around everySec, so the gateway can't pair a purchase with
+    // the requests it pays for by timing.
+    const every = cfg.validator.mystery!.everySec * 1000
+    const restock = async () => {
+      try { g.tokens.push(...await buyTokens(g.url, key, 8 + Math.floor(Math.random() * 9))); g.tokensOk = true }
+      catch (e: any) { if (/HTTP 404/.test(e.message)) g.tokensOk = false; else log(`[${g.url}] tokens not bought yet: ${e.message.slice(0, 120)}`) }
+    }
+    if (Date.now() < g.mystery.lastAt) { // not time to shop: maybe restock, never in the same tick as a purchase
+      if (g.tokens.length < 3 && g.tokensOk !== false && Math.random() < 0.3) await restock()
+      continue
+    }
+    if (!g.tokens.length && g.tokensOk !== false) { await restock(); g.mystery.lastAt = Date.now() + every * Math.random(); continue } // spend on a later tick
+    g.mystery.lastAt = Date.now() + every * (0.5 + Math.random()) // next purchase at a random time, 0.5x to 1.5x everySec
     const canary = checker.canary(Math.floor(Math.random() * 2 ** 31))
-    // pay with a prepaid token when the gateway sells them (bought in batches, so a purchase and the requests
-    // it pays for can't be paired up); else with the API key like any other customer
-    if (!g.tokens.length) g.tokens = await buyTokens(g.url, key, 10).catch(e => { log(`[${g.url}] tokens not bought: ${e.message}`); return [] })
     const token = g.tokens.shift()
     const res = await fetch(`${g.url}/v1/extract`, { method: 'POST', headers: { authorization: token ? token.header : `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(canary.request), signal: AbortSignal.timeout(3 * cfg.gateway.minerTimeoutMs) })
       .then(async r => ({ status: r.status, body: await r.json() })).catch(() => null)
