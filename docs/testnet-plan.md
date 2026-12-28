@@ -169,7 +169,26 @@ Pass criteria are the same as `flux demo`, plus three more:
 - plain `set_weights` is refused while commit-reveal is on
 - the revealed weights equal the weights computed from the receipts
 
-## 5. Risks
+## 5. Timing, measured on testnet (read-only)
+
+Several checks depend on block timing: the audit sample waits for a later block, and a receipt's block
+must not be older than a tolerance. The values for 12-second chains were checked against the live
+testnet with a probe that only reads public blocks (no keys, no TAO):
+
+```bash
+npx tsx scripts/testnet-timing.ts            # wss://test.finney.opentensor.ai:443, last 60 blocks
+```
+
+Measured on 28 Dec 2026 (two runs):
+
+| | Measured | What Flux needs |
+|---|---|---|
+| Block interval | 11.996–12.004 s (mean 12.000 s) | the 3-block audit delay must exceed tolerance + skew: 36.0 s > 30 s |
+| Honest receipt's block age | ≤ 12.0 s + 5 s miner timeout = 17.0 s | within the 25 s tolerance (was 20 s; raised after this measurement for margin) |
+| Finality lag | 2–3 blocks | the sample is decided 60–72 s after a request; validators wait for it |
+| Old block bodies | readable 1,000, 10,000 and 100,000 blocks back | validators read block timestamps from bodies, not from pruned state |
+
+## 6. Risks
 
 - Losing the race for a subnet slot (one every 720 blocks network-wide). Submit as the limit
   ends. If we lose, wait 2.4 hours, or use a subnet from the organisers.

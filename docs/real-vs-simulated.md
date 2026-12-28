@@ -149,7 +149,7 @@ A failed audit distrusts the gateway. An audit fails when:
 - a sampled request's bodies are gone;
 - the payload hash that seeds the miner assignment isn't the customer's real payload;
 - a receipt names a backdated block. The validator checks the block's on-chain timestamp against
-  the receipt's time. Allowing 10 s locally and 20 s elsewhere means any block the gateway may
+  the receipt's time. Allowing 10 s locally and 25 s elsewhere means any block the gateway may
   legally name still has its deciding block in the future.
 
 A gateway that keeps less than the validator's own audit rate (`validator.sampleRate`) is distrusted. In
@@ -241,5 +241,9 @@ access to the miners and the gateway.
 
   Validators read these within seconds and store none of them. The dashboard's latest run is held in the
   gateway's memory only.
-- **Timing tested on the local chain only.** The timing values for 12-second blocks (3-block delay,
-  20 s tolerance) follow from the same rule as the local ones, but have only run on the local chain.
+- **Timing on testnet: measured, not yet run end to end.** A read-only probe of the public testnet
+  (`npx tsx scripts/testnet-timing.ts`, no keys or TAO) found blocks every 11.996 to 12.004 s, finality 2
+  to 3 blocks behind, and block bodies 100,000 blocks back still readable. With those numbers an honest
+  receipt names a block at most ~17 s old (tolerance 25 s), and the deciding block is 36 s on (more than
+  the 30 s a backdating gateway would need). Gateways, miners and validators have not yet run there
+  together (see [testnet-plan.md](testnet-plan.md)).

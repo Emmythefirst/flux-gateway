@@ -23,9 +23,11 @@ export interface AuditTiming {
   skewMs: number
 }
 
-/** Local fast blocks are 0.25 s: 60 blocks = 15 s > 10 s tolerance. Testnet/mainnet blocks are 12 s: 3 blocks = 36 s > 20 s. */
+/** Local fast blocks are 0.25 s: 60 blocks = 15 s > 10 s tolerance + 3 s skew. Testnet/mainnet blocks are 12 s:
+ *  3 blocks = 36 s > 25 s tolerance + 5 s skew. Testnet measured (scripts/testnet-timing.ts, docs/testnet-plan.md):
+ *  intervals 11.996-12.004 s, so an honest receipt's block is at most ~12 s + the 5 s miner timeout old. */
 export function auditTiming(network: string): AuditTiming {
-  return network === 'local' ? { delayBlocks: 60, toleranceMs: 10_000, skewMs: 3_000 } : { delayBlocks: 3, toleranceMs: 20_000, skewMs: 5_000 }
+  return network === 'local' ? { delayBlocks: 60, toleranceMs: 10_000, skewMs: 3_000 } : { delayBlocks: 3, toleranceMs: 25_000, skewMs: 5_000 }
 }
 
 /** Deterministic: the same block hash, request id and rate always give the same answer. */
