@@ -25,6 +25,7 @@ import { watchPayments } from './deposits.ts'
 import { servicesDocument, openApiSpec, pricingDocument } from './service-docs.ts'
 import { dashboardSnapshot, dashboardFile, type LatestRun } from './dashboard.ts'
 import { auditTiming, decidePendingAudits } from '../core/audit-sample.ts'
+import { assignMiners, assignmentSeed, contentSha256, seedBlockOf } from '../core/assignment.ts'
 
 const cfg = loadConfig()
 if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
@@ -81,6 +82,13 @@ await api.rpc.chain.subscribeFinalizedHeads(async h => {
     if (r.kept + r.deleted) console.log(`audit sample decided: kept bodies of ${r.kept} request(s), deleted ${r.deleted}`)
   } catch (e: any) { console.log(`audit sample: ${e?.message ?? e}`) } finally { deciding = false }
 })
+const seedHashes = new Map<number, string>() // window block -> hash (for the miner assignment)
+async function seedHash(block: number): Promise<string> {
+  const b = seedBlockOf(block, timing.seedWindowBlocks)
+  let hash = seedHashes.get(b)
+  if (!hash) { hash = (await api.rpc.chain.getBlockHash(b)).toHex(); seedHashes.set(b, hash); if (seedHashes.size > 100) seedHashes.delete(seedHashes.keys().next().value!) }
+  return hash
+}
 let latestRun: LatestRun | null = null // the dashboard's latest answered run, in memory only (never on disk)
 
 // ---- payments: test-TAO deposits and gamma spent at this service, from finalized blocks ----
@@ -133,9 +141,13 @@ async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?
   if (!reserve(db, key.customer_address, price)) return { status: 402, body: isGammaAccount(key.customer_address) ? { error: 'insufficient_balance', spend_gamma_at: gateway.address, netuid, price_gamma: String(price / 1e9) } : { error: 'insufficient_balance', deposit_to: billing.address, price_tao: raoToTao(price) } }
   const requestId = randomId('req')
   const body = Buffer.from(JSON.stringify({ request_id: requestId, text: request.text }))
-  const called = fault && (fault[1] === 'skip' || fault[1] === 'fake-timeout') ? ms.filter(m => m.hotkey !== fault[2]) : ms
+  // which miners get it: the chain's block hash and the customer's payload decide, not the gateway
+  const block = head, contentSha = contentSha256({ text: request.text })
+  const assigned = new Set(assignMiners(assignmentSeed(contentSha, await seedHash(block)), ms.map(m => m.hotkey), cfg.gateway.fanout))
+  const targets = ms.filter(m => assigned.has(m.hotkey))
+  const called = fault && (fault[1] === 'skip' || fault[1] === 'fake-timeout') ? targets.filter(m => m.hotkey !== fault[2]) : targets
   const results = await Promise.all(called.map(m => callMiner(m, requestId, body, request)))
-  if (fault?.[1] === 'fake-timeout') { const victim = ms.find(m => m.hotkey === fault[2]); if (victim) results.push({ miner: victim, status: 'timeout', latency: cfg.gateway.minerTimeoutMs, check: { pass: false, score: 0, reason: `no answer within ${cfg.gateway.minerTimeoutMs} ms` } }) }
+  if (fault?.[1] === 'fake-timeout') { const victim = targets.find(m => m.hotkey === fault[2]); if (victim) results.push({ miner: victim, status: 'timeout', latency: cfg.gateway.minerTimeoutMs, check: { pass: false, score: 0, reason: `no answer within ${cfg.gateway.minerTimeoutMs} ms` } }) }
   // the owner's checker sees every answer at once (`checkAll` lets it compare miners, e.g. consensus)
   const answered = results.filter(r => r.status === 'ok' && r.raw)
   const verdicts = await runChecker(checker, request, answered.map(r => r.answer))
@@ -143,11 +155,11 @@ async function handleExtract(key: ApiKeyRow, request: { text: string }, idemKey?
   const winner = results.filter(r => r.check.pass).sort((a, b) => b.check.score - a.check.score || a.latency - b.latency)[0]
   const paid = !!winner
   if (paid) settle(db, key.customer_address, price); else refund(db, key.customer_address, price)
-  const ts = new Date().toISOString(), block = head
+  const ts = new Date().toISOString()
   const receipts: Receipt[] = results.map(r => signReceipt(gateway, {
     v: 1, request_id: requestId, chain: genesis, netuid, gateway_hotkey: gateway.address, miner_hotkey: r.miner.hotkey, miner_uid: r.miner.uid,
     request_sha256: sha256Hex(body), response_sha256: r.raw ? sha256Hex(r.raw) : null, miner_signature: r.sig ?? null,
-    status: r.status, pass: r.check.pass, score: r.check.score, reason: r.check.reason, latency_ms: r.latency, block, chosen: r === winner, paid, payment: isGammaAccount(key.customer_address) ? 'gamma' : 'transfer', ts,
+    status: r.status, pass: r.check.pass, score: r.check.score, reason: r.check.reason, latency_ms: r.latency, block, content_sha256: contentSha, fanout: cfg.gateway.fanout, chosen: r === winner, paid, payment: isGammaAccount(key.customer_address) ? 'gamma' : 'transfer', ts,
   }))
   const expires = Math.floor(Date.now() / 1000) + cfg.gateway.auditRetentionSec
   db.exec('BEGIN')
@@ -192,7 +204,7 @@ createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://x')
   try {
     if (req.method === 'GET' && url.pathname === '/v1/info') {
-      return send(res, 200, { netuid, gateway_hotkey: gateway.address, billing_address: billing.address, price_tao: raoToTao(cfg.gateway.priceRao), checker: checker.name, audit_rate: cfg.gateway.auditRate, audit_delay_blocks: timing.delayBlocks, miners: miners().map(m => ({ uid: m.uid, hotkey: m.hotkey })) })
+      return send(res, 200, { netuid, gateway_hotkey: gateway.address, billing_address: billing.address, price_tao: raoToTao(cfg.gateway.priceRao), checker: checker.name, fanout: cfg.gateway.fanout, audit_rate: cfg.gateway.auditRate, audit_delay_blocks: timing.delayBlocks, seed_window_blocks: timing.seedWindowBlocks, miners: miners().map(m => ({ uid: m.uid, hotkey: m.hotkey })) })
     }
     if (req.method === 'GET' && url.pathname === '/v1/receipts') {
       const byId = url.searchParams.get('request_id')

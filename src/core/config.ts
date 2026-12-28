@@ -15,6 +15,8 @@ export interface FluxConfig {
    */
   keys: Record<'ownerCold' | 'ownerHot' | 'validatorCold' | 'validatorHot' | 'minerGoodCold' | 'minerGoodHot' | 'minerBadCold' | 'minerBadHot' | 'customer' | 'billing' | 'oracle', string>
   gateway: { port: number; priceRao: number; priceGamma: number; publicUrl?: string; minerTimeoutMs: number
+    /** Miners per request (0 = all). Which ones is decided by the chain and the payload (core/assignment.ts), not by the gateway. */
+    fanout: number
     /** Share of requests whose raw bodies are kept for audit (decided by a later block's hash); the rest are deleted within seconds. */
     auditRate: number
     /** How long the sampled bodies are kept. */
@@ -62,7 +64,7 @@ export function defaultConfig(): FluxConfig {
       customer: '//FluxCustomer', billing: '//FluxGatewayBilling',
       oracle: '//FluxOracle', // LOCAL ONLY: feeds a simulated TAO/USD price (testnet has a real oracle)
     },
-    gateway: { port: 8080, priceRao: 10_000_000, priceGamma: 10_000_000, minerTimeoutMs: 5000, auditRate: 0.2, auditRetentionSec: 3600, rateLimit: { capacity: 10, refillPerSec: 1 } },
+    gateway: { port: 8080, priceRao: 10_000_000, priceGamma: 10_000_000, minerTimeoutMs: 5000, fanout: 0, auditRate: 0.2, auditRetentionSec: 3600, rateLimit: { capacity: 10, refillPerSec: 1 } },
     // The chain rejects exactly 127.0.0.1 as an axon IP; 127.0.0.2 is still loopback on Linux.
     miners: { axonIp: '127.0.0.2', goodPort: 8091, badPort: 8092 },
     validator: { intervalSec: 5, sampleRate: 0.2, crossCheckTolerance: 0.5 },

@@ -27,9 +27,16 @@ export interface ReceiptBody {
   score: number
   reason: string
   latency_ms: number
-  /** Best block when the gateway signed this receipt. Block + delay decides whether the bodies are kept for
-   *  audit (core/audit-sample.ts); validators check the block's timestamp against ts so it can't be backdated. */
+  /** Best block when the request arrived. It seeds which miners get the request (core/assignment.ts), and
+   *  block + delay decides whether the bodies are kept for audit (core/audit-sample.ts). Validators check
+   *  the block's timestamp against ts so it can't be backdated. */
   block: number
+  /** sha256 of the canonical JSON of the customer's payload ({ text }): seeds the miner assignment.
+   *  Customers can compute it themselves; sampled audits check it against the request body. */
+  content_sha256: string
+  /** How many miners the request was assigned to (0 = all eligible). Signed, so every request is judged
+   *  by its own rule; validators distrust a gateway that keeps changing it. */
+  fanout: number
   /** This miner's answer was the one returned to the customer. */
   chosen: boolean
   /** The customer was charged for this request (some answer passed). Only paid traffic earns rewards. */

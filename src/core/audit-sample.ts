@@ -3,7 +3,8 @@
 // not exist yet when the gateway signs its receipts: receipt.block + delayBlocks. So the gateway can't
 // know which requests will be audited and can't behave well only on those.
 //
-// The gateway also signs `block`, so it could backdate it to an older block whose deciding hash it
+// `block` is the best block when the request arrived (before the miners are called: it also seeds which
+// miners get the request, see core/assignment.ts). The gateway signs it, so it could backdate it to an older block whose deciding hash it
 // already knows. Validators stop that by checking the block's on-chain timestamp against the receipt's
 // `ts`: it must be at most `toleranceMs` older. delayBlocks × block time is longer than that tolerance,
 // so a block the gateway may legally name is always one whose deciding block is still in the future.
@@ -21,11 +22,13 @@ export interface AuditTiming {
   toleranceMs: number
   /** How much newer (clock skew between the gateway and the chain). */
   skewMs: number
+  /** Miner assignment seeds come from the first block of windows this long (core/assignment.ts); longer than tolerance + skew. */
+  seedWindowBlocks: number
 }
 
 /** Local fast blocks are 0.25 s: 60 blocks = 15 s > 10 s tolerance. Testnet/mainnet blocks are 12 s: 3 blocks = 36 s > 20 s. */
 export function auditTiming(network: string): AuditTiming {
-  return network === 'local' ? { delayBlocks: 60, toleranceMs: 10_000, skewMs: 3_000 } : { delayBlocks: 3, toleranceMs: 20_000, skewMs: 5_000 }
+  return network === 'local' ? { delayBlocks: 60, toleranceMs: 10_000, skewMs: 3_000, seedWindowBlocks: 64 } : { delayBlocks: 3, toleranceMs: 20_000, skewMs: 5_000, seedWindowBlocks: 3 }
 }
 
 /** Deterministic: the same block hash, request id and rate always give the same answer. */

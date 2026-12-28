@@ -6,7 +6,8 @@
 //     matched to receipt hashes); a sampled request whose bodies are gone, or a receipt naming a
 //     backdated block, is a failed audit
 //   - compare each miner's own signed call log with its receipts (withholding), with retries
-//   - check that every request it handled went to every eligible miner (coverage / starvation)
+//   - check that every request went to the miners the chain assigned it (all of them, or k of them by
+//     block hash and payload): leaving one out is starvation, sending to others is steering
 //   - compare what its receipts say about each miner with this validator's own hidden tests
 // A gateway that fails any check is dropped; the others keep counting. Weights come ONLY from the
 // verified, paid receipts of trusted gateways, weighted by how the customer paid.
@@ -20,7 +21,8 @@ import { sign as btSign } from '../core/btauth.ts'
 import { verifyReceipt, minerResponseMessage, MINER_SIGNATURE_HEADER, type Receipt } from '../core/receipts.ts'
 import { weightsFromReceipts, crossCheck, means, tallyReceipts, paymentWeightsFor, type ScoreTally } from '../core/weights.ts'
 import { findGaps, retryMissing, WithholdingTracker, type MinerLogEntry } from '../core/minerlog.ts'
-import { findCoverageGaps, CoverageTracker, DEFAULT_COVERAGE_POLICY } from '../core/coverage.ts'
+import { CoverageTracker, DEFAULT_COVERAGE_POLICY } from '../core/coverage.ts'
+import { findAssignmentGaps, assignmentSeed, seedBlockOf, contentSha256, fanoutChanges } from '../core/assignment.ts'
 import { judgeFailures, type Observation } from '../core/failures.ts'
 import { auditTiming, isSampled, checkReceiptBlock } from '../core/audit-sample.ts'
 import { invoiceChecker } from '../examples/invoice/checker.ts'
@@ -39,10 +41,13 @@ const gatewayUrls = process.env.FLUX_GATEWAY_URL ? [process.env.FLUX_GATEWAY_URL
 const log = (...a: unknown[]) => console.log(...a)
 const timing = auditTiming(cfg.network)
 const blockTimes = new Map<number, number>()
+const blockHashes = new Map<number, string>()
+const blockHash = async (n: number) => { let x = blockHashes.get(n); if (!x) { x = (await api.rpc.chain.getBlockHash(n)).toHex(); blockHashes.set(n, x); if (blockHashes.size > 5000) blockHashes.delete(blockHashes.keys().next().value!) } return x }
 const blockTime = async (n: number) => { let t = blockTimes.get(n); if (t === undefined) { t = await blockTimestamp(api, n); blockTimes.set(n, t); if (blockTimes.size > 5000) blockTimes.delete(blockTimes.keys().next().value!) } return t }
 
 const WINDOW = 500
 const WITHHOLD_GRACE_MS = 15_000
+const MAX_FANOUT_CHANGES = 2 // a config change or two; more is choosing k per request
 const myHiddenIds = new Set<string>() // our own hidden-test requests, never counted as gateway calls
 const hidden = new Map<string, ScoreTally>()
 const firstSeen = new Map<string, number>() // miner hotkey -> when this validator first saw it serving
@@ -65,6 +70,7 @@ class Gateway {
   rejected = 0
   withholding = new WithholdingTracker()
   coverage = new CoverageTracker()
+  steered = new CoverageTracker()        // requests sent to miners the chain didn't assign
   phantom = new CoverageTracker()        // claims that miners failed calls they never received
   scoring: Receipt[] = []                // window minus failure receipts that aren't corroborated
   constructor(readonly url: string) {}
@@ -90,6 +96,7 @@ async function auditOne(g: Gateway, r: Receipt, ours: Receipt[]): Promise<'agree
   const a: any = await res.json()
   if (sha256Hex(a.request_body ?? '') !== r.request_sha256) return 'disagree'
   const request = { text: JSON.parse(a.request_body).text }
+  if (contentSha256(request) !== r.content_sha256) return 'disagree' // the assignment seed must be the customer's real payload
   // re-run the owner's checker over the same answers, the same way the gateway did (all at once)
   const answered = ours.filter(rec => rec.status === 'ok')
   const answers: unknown[] = []
@@ -196,12 +203,21 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
   }
   const withholding = g.withholding.verdict(epoch)
 
-  // 4. coverage: did every request go to every eligible miner? (the gateway's own receipts say)
+  // 4. assignment: did every request go to exactly the miners the chain assigned? (its own receipts say)
   const eligible = new Map(miners.map(m => [m.hotkey, firstSeen.get(m.hotkey)!]))
-  const uncovered = findCoverageGaps(g.all, eligible, DEFAULT_COVERAGE_POLICY.graceMs)
-  g.coverage.observe(epoch, uncovered)
-  const coverage = g.coverage.verdict(epoch)
-  for (const [hk, ids] of uncovered) log(`[${g.url}] coverage: miner uid ${uidOf.get(hk)} left out of ${ids.length} request(s)`)
+  const seeds = new Map<string, string>()
+  for (const r of g.all) {
+    if (!(r.fanout > 0) || seeds.has(r.request_id) || !Number.isInteger(r.block) || !r.content_sha256) continue
+    const hash = await blockHash(seedBlockOf(r.block, timing.seedWindowBlocks)).catch(() => undefined)
+    if (hash) seeds.set(r.request_id, assignmentSeed(r.content_sha256, hash))
+  }
+  const assignment = findAssignmentGaps(g.all, eligible, DEFAULT_COVERAGE_POLICY.graceMs, r => seeds.get(r.request_id))
+  const kChanges = fanoutChanges(g.all)
+  g.coverage.observe(epoch, assignment.missing)
+  g.steered.observe(epoch, assignment.extra)
+  const coverage = g.coverage.verdict(epoch), steered = g.steered.verdict(epoch)
+  for (const [hk, ids] of assignment.missing) log(`[${g.url}] coverage: miner uid ${uidOf.get(hk)} left out of ${ids.length} request(s) it was assigned`)
+  for (const [hk, ids] of assignment.extra) log(`[${g.url}] steering: miner uid ${uidOf.get(hk)} sent ${ids.length} request(s) the chain didn't assign it`)
 
   // 5. failure receipts ("timeout", "error") count against a miner only if corroborated (see core/failures.ts)
   const judged = judgeFailures(g.window, hk => ({
@@ -223,6 +239,8 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     mismatches.length > 0 && `receipts contradict hidden tests for ${mismatches.length} miner(s)`,
     withholding.distrust && `withholding: ${withholding.reason}`,
     coverage.distrust && `starving miners: ${coverage.reason}`,
+    kChanges > MAX_FANOUT_CHANGES && `changes how many miners get each request (${kChanges} times in its last ${g.all.length} receipts)`,
+    steered.distrust && `sends miners work the chain didn't assign them (${steered.starved.reduce((a, s) => Math.max(a, s.requests), 0)} requests)`,
     phantom.distrust && `claims miners failed calls they never received (${phantom.starved.reduce((a, s) => Math.max(a, s.requests), 0)} receipts)`,
   ].filter(Boolean) as string[]
   if (problems.length) log(`[${g.url}] DISTRUSTED: ${problems.join('; ')}`)
@@ -230,7 +248,7 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     ...status, trusted: problems.length === 0, reason: problems.join('; ') || 'all checks passed',
     gatewayDisagreements: g.disagreements, auditFailures: g.auditFailures, auditRate: g.auditRate, crossCheckMismatches: mismatches, rejectedReceipts: g.rejected,
     verifiedReceipts: g.window.length, receiptIds: [...new Set(g.window.map(r => r.request_id))],
-    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, phantom, failureReceiptsCounted: judged.counted, failureReceiptsExcluded: judged.excluded.size,
+    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, steered, fanout: g.all.at(-1)?.fanout ?? null, fanoutChanges: kChanges, phantom, failureReceiptsCounted: judged.counted, failureReceiptsExcluded: judged.excluded.size,
   }
 }
 
