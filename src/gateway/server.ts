@@ -25,7 +25,8 @@ import { watchPayments } from './deposits.ts'
 import { servicesDocument, openApiSpec, pricingDocument } from './service-docs.ts'
 import { dashboardSnapshot, dashboardFile, type LatestRun } from './dashboard.ts'
 import { auditTiming, decidePendingAudits } from '../core/audit-sample.ts'
-import { assignMiners, assignmentSeed, contentSha256, seedBlockOf } from '../core/assignment.ts'
+import { assignMiners, assignmentSeed, contentSha256 } from '../core/assignment.ts'
+import { BeaconChain } from '../core/beacon.ts'
 import { reliabilityAt, requestBody } from '../core/reliability.ts'
 
 const cfg = loadConfig()
@@ -64,12 +65,13 @@ const miners = () => neurons.filter(n => n.axon && n.hotkey !== gateway.address 
 //   FLUX_FAULT=skip:<miner hotkey>      never send that miner requests (starvation)
 //   FLUX_FAULT=withhold:<miner hotkey>  call it, but publish no receipt for it (withholding)
 //   FLUX_FAULT=fake-timeout:<hotkey>  never call that miner, but sign a "timeout" receipt for it
+//   FLUX_FAULT=steer:<hotkey>         always send that miner the request, in place of an assigned one
 //   FLUX_FAULT=drop-bodies            claim to keep bodies for audit, but delete them all once the sample is decided
 const dropBodies = process.env.FLUX_FAULT === 'drop-bodies'
-const fault = /^(skip|withhold|fake-timeout):(\w{46,48})$/.exec(process.env.FLUX_FAULT ?? '')
-if (process.env.FLUX_FAULT && !fault && !dropBodies) throw new Error('FLUX_FAULT must be skip:<hotkey>, withhold:<hotkey>, fake-timeout:<hotkey> or drop-bodies')
+const fault = /^(skip|withhold|fake-timeout|steer):(\w{46,48})$/.exec(process.env.FLUX_FAULT ?? '')
+if (process.env.FLUX_FAULT && !fault && !dropBodies) throw new Error('FLUX_FAULT must be skip:<hotkey>, withhold:<hotkey>, fake-timeout:<hotkey>, steer:<hotkey> or drop-bodies')
 if (dropBodies) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will delete every body it should keep for audit !!!`)
-if (fault) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will ${({ skip: 'never call', withhold: 'withhold receipts for', 'fake-timeout': 'sign fake timeout receipts for' } as Record<string, string>)[fault[1]]} miner ${fault[2]} !!!`)
+if (fault) console.log(`!!! TEST-ONLY FAULT INJECTION ACTIVE: this gateway will ${({ skip: 'never call', withhold: 'withhold receipts for', 'fake-timeout': 'sign fake timeout receipts for', steer: 'send every request to' } as Record<string, string>)[fault[1]]} miner ${fault[2]} !!!`)
 
 // ---- sampled retention: bodies are kept only for requests a LATER block's hash picks for audit ----
 // Each receipt names the best block at signing; once block + delay is final, its hash decides which
@@ -86,12 +88,16 @@ await api.rpc.chain.subscribeFinalizedHeads(async h => {
     if (r.kept + r.deleted) console.log(`audit sample decided: kept bodies of ${r.kept} request(s), deleted ${r.deleted}`)
   } catch (e: any) { console.log(`audit sample: ${e?.message ?? e}`) } finally { deciding = false }
 })
-const seedHashes = new Map<number, string>() // window block -> hash (for the miner assignment)
-async function seedHash(block: number): Promise<string> {
-  const b = seedBlockOf(block, timing.seedWindowBlocks)
-  let hash = seedHashes.get(b)
-  if (!hash) { hash = (await api.rpc.chain.getBlockHash(b)).toHex(); seedHashes.set(b, hash); if (seedHashes.size > 100) seedHashes.delete(seedHashes.keys().next().value!) }
-  return hash
+// ---- the beacon: one value per request from a hash chain committed in advance (core/beacon.ts) ----
+// The root is this gateway's secret (kept in its local database, like its other state); the next index
+// is saved with every reveal, so a restart continues the same chain instead of starting a new one.
+let beacon = new BeaconChain(kvGet(db, 'beacon.root') ?? undefined, Number(kvGet(db, 'beacon.next') ?? 1))
+kvSet(db, 'beacon.root', beacon.root)
+function reveal() {
+  if (beacon.exhausted) { beacon = new BeaconChain(); kvSet(db, 'beacon.root', beacon.root) }
+  const r = beacon.reveal()
+  kvSet(db, 'beacon.next', String(beacon.next))
+  return r
 }
 let latestRun: LatestRun | null = null // the dashboard's latest answered run, in memory only (never on disk)
 
@@ -137,18 +143,19 @@ async function callMiner(m: Neuron, requestId: string, body: Buffer, request: un
   }
 }
 
-// which miners get a request: the chain's block hash and the payload decide, not the gateway
+// which miners get a request: the payload and the next beacon value decide, not the gateway
 async function dispatch(text: string) {
   const requestId = randomId('req')
   const body = Buffer.from(requestBody(requestId, text))
-  const block = head, contentSha = contentSha256({ text })
+  const block = head, contentSha = contentSha256({ text }), b = reveal()
   const ms = miners()
-  const assigned = new Set(assignMiners(assignmentSeed(contentSha, await seedHash(block)), ms.map(m => m.hotkey), cfg.gateway.fanout))
+  const assigned = new Set(assignMiners(assignmentSeed(contentSha, b.value), ms.map(m => m.hotkey), cfg.gateway.fanout))
   const targets = ms.filter(m => assigned.has(m.hotkey))
+  if (fault?.[1] === 'steer' && !assigned.has(fault[2])) { const friend = ms.find(m => m.hotkey === fault[2]); if (friend && targets.length) targets[targets.length - 1] = friend }
   const called = fault && (fault[1] === 'skip' || fault[1] === 'fake-timeout') ? targets.filter(m => m.hotkey !== fault[2]) : targets
   const results = await Promise.all(called.map(m => callMiner(m, requestId, body, { text })))
   if (fault?.[1] === 'fake-timeout') { const victim = targets.find(m => m.hotkey === fault[2]); if (victim) results.push({ miner: victim, status: 'timeout', latency: cfg.gateway.minerTimeoutMs, check: { pass: false, score: 0, reason: `no answer within ${cfg.gateway.minerTimeoutMs} ms` } }) }
-  return { requestId, body, block, contentSha, results }
+  return { requestId, body, block, contentSha, beacon: b, results }
 }
 
 type Dispatched = Awaited<ReturnType<typeof dispatch>>
@@ -159,6 +166,7 @@ function store(d: Dispatched, ts: string, o: { winner?: CallResult; paid: boolea
     v: 1, request_id: d.requestId, chain: genesis, netuid, gateway_hotkey: gateway.address, miner_hotkey: r.miner.hotkey, miner_uid: r.miner.uid,
     request_sha256: sha256Hex(d.body), response_sha256: r.raw ? sha256Hex(r.raw) : null, miner_signature: r.sig ?? null,
     status: r.status, pass: r.check.pass, score: r.check.score, reason: r.check.reason, latency_ms: r.latency, block: d.block, content_sha256: d.contentSha,
+    beacon_tip: d.beacon.tip, beacon_index: d.beacon.index, beacon_value: d.beacon.value,
     fanout: cfg.gateway.fanout, canary_seed: o.canarySeed, chosen: r === o.winner, paid: o.paid, payment: o.payment, ts,
   }))
   const expires = Math.floor(Date.now() / 1000) + cfg.gateway.auditRetentionSec
@@ -240,7 +248,7 @@ createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://x')
   try {
     if (req.method === 'GET' && url.pathname === '/v1/info') {
-      return send(res, 200, { netuid, gateway_hotkey: gateway.address, billing_address: billing.address, price_tao: raoToTao(cfg.gateway.priceRao), checker: checker.name, fanout: cfg.gateway.fanout, audit_rate: cfg.gateway.auditRate, audit_delay_blocks: timing.delayBlocks, seed_window_blocks: timing.seedWindowBlocks, miners: miners().map(m => ({ uid: m.uid, hotkey: m.hotkey })) })
+      return send(res, 200, { netuid, gateway_hotkey: gateway.address, billing_address: billing.address, price_tao: raoToTao(cfg.gateway.priceRao), checker: checker.name, fanout: cfg.gateway.fanout, audit_rate: cfg.gateway.auditRate, audit_delay_blocks: timing.delayBlocks, beacon_tip: beacon.tip, miners: miners().map(m => ({ uid: m.uid, hotkey: m.hotkey })) })
     }
     if (req.method === 'GET' && url.pathname === '/v1/receipts') {
       const byId = url.searchParams.get('request_id')

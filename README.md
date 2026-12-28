@@ -30,10 +30,12 @@ npm run flux -- demo --gamma          # paid with gamma by a customer using the 
 npm run flux -- demo --commit-reveal  # with commit-reveal on, as CI runs it (needs live drand)
 npm run flux -- demo --hosted         # Flux as a validator's service on a subnet another team owns
 npm run flux -- demo --multi          # four gateways: one starves the best miner, one fakes failures, one deletes audit data; all caught
-npm test                              # 96 unit tests, including parity with the official Python SDK
+npm run flux -- demo --sampling       # four miners, two per request, picked by the payload and a beacon; a steering gateway is caught
+npm test                              # 101 unit tests, including parity with the official Python SDK
 ```
 
-Ports used: 9944/9945 (chain), 8080 (gateway and dashboard), 8091/8092 (miners). npm may warn that
+Ports used: 9944/9945 (chain), 8080 (gateway and dashboard), 8091/8092 (miners), and for `--multi`
+and `--sampling` also 8081–8083 (more gateways) and 8093/8094 (more miners). npm may warn that
 `esbuild` has an install script that wasn't run; it isn't needed. `flux demo` always replaces the
 local chain container, keeps its state in `.flux/demo/`, and exits non-zero if any step fails.
 
@@ -45,7 +47,7 @@ local chain container, keeps its state in `.flux/demo/`, and exits non-zero if a
    signing with a hotkey that spent **gamma** at Flux (Bittensor's subnet-service standard, so
    `btcli service call` works with no Flux-specific client).
 2. The gateway sends the request to every miner (or, on a large subnet, to `k` miners picked by the
-   chain's block hash and the payload, not by the gateway), signed with btauth/1.
+   payload and a hash-chain beacon the gateway committed to, not by the gateway), signed with btauth/1.
 3. The subnet owner's checker, `check(request, response) -> { pass, score, reason }`, scores each
    answer. The example task is invoice extraction: schema, line maths, total, and every field found
    in the source text.
@@ -58,7 +60,7 @@ local chain container, keeps its state in `.flux/demo/`, and exits non-zero if a
    - its signer isn't allowed by the chain
    - a re-check of the requests a later block sampled disagrees, or their bodies are gone
    - miners' own call logs show withheld receipts
-   - its receipts show it left out a miner the chain assigned (starvation), or called one it didn't
+   - its receipts show it left out an assigned miner (starvation), or called one that wasn't (steering)
    - it claims miners failed calls they never received
    - its receipts contradict the validator's hidden tests
 

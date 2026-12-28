@@ -27,16 +27,21 @@ export interface ReceiptBody {
   score: number
   reason: string
   latency_ms: number
-  /** Best block when the request arrived. It seeds which miners get the request (core/assignment.ts), and
-   *  block + delay decides whether the bodies are kept for audit (core/audit-sample.ts). Validators check
+  /** Best block when the request arrived. Block + delay decides whether the bodies are kept for audit
+   *  (core/audit-sample.ts). Validators check
    *  the block's timestamp against ts so it can't be backdated. */
   block: number
-  /** sha256 of the canonical JSON of the customer's payload ({ text }): seeds the miner assignment.
+  /** sha256 of the canonical JSON of the customer's payload ({ text }): with the beacon, seeds the miner assignment.
    *  Customers can compute it themselves; sampled audits check it against the request body. */
   content_sha256: string
   /** Set on canaries (known-answer requests from the checker's `canary(seed)`, never billed): the seed,
    *  so anyone can regenerate the request and its answer. null on customer requests. */
   canary_seed: number | null
+  /** The gateway's beacon (core/beacon.ts): the chain it committed to, and the value revealed for this
+   *  request. With content_sha256 it seeds which miners get the request; nobody can predict or pick it. */
+  beacon_tip: string
+  beacon_index: number
+  beacon_value: string
   /** How many miners the request was assigned to (0 = all eligible). Signed, so every request is judged
    *  by its own rule; validators distrust a gateway that keeps changing it. */
   fanout: number

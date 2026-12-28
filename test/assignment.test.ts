@@ -1,7 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { assignMiners, assignmentSeed, contentSha256, seedBlockOf, findAssignmentGaps, fanoutChanges } from '../src/core/assignment.ts'
-import { auditTiming } from '../src/core/audit-sample.ts'
+import { assignMiners, assignmentSeed, contentSha256, findAssignmentGaps, fanoutChanges } from '../src/core/assignment.ts'
 
 const miners = Array.from({ length: 12 }, (_, i) => `miner${i}`)
 const T0 = Date.parse('2026-12-27T12:00:00Z')
@@ -20,16 +19,6 @@ test('every miner gets about k/n of the requests (no miner can be ranked out by 
   const hits = new Map(miners.map(m => [m, 0]))
   for (let i = 0; i < 3000; i++) for (const m of assignMiners(assignmentSeed(contentSha256({ text: `req ${i}` }), '0xfeed'), miners, 3)) hits.set(m, hits.get(m)! + 1)
   for (const [m, n] of hits) assert.ok(n > 600 && n < 900, `${m} got ${n} of 3000 at k=3/12 (expect ~750)`)
-})
-
-test('the seed block is fixed for a whole window, longer than the clock tolerance', () => {
-  for (const net of ['local', 'test']) {
-    const t = auditTiming(net), blockMs = net === 'local' ? 250 : 12_000
-    assert.ok(t.seedWindowBlocks * blockMs > t.toleranceMs + t.skewMs, `${net}: a gateway may choose between at most two seed windows`)
-  }
-  assert.equal(seedBlockOf(1000, 64), 960)
-  assert.equal(seedBlockOf(1023, 64), 960)
-  assert.equal(seedBlockOf(1024, 64), 1024)
 })
 
 test('a request sent to exactly its assigned miners has no gaps', () => {

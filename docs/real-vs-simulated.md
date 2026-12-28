@@ -77,12 +77,21 @@ the operator to its own billing address. So each receipt records, signed, how th
 Crafted traffic big enough to matter also shows up as a contradiction with the validator's own
 hidden tests (tolerance 0.5), which distrusts the gateway.
 
-**Starving a miner.** Each request goes to the miners the chain assigns it: every eligible miner by
-default (`gateway.fanout: 0`), or, on a large subnet, `k` of them. Which `k` is not the gateway's
-choice. They are the `k` miners with the lowest `H(seed, hotkey)`, where the seed is the hash of the
-customer's payload and the hash of the first block of a fixed window (64 blocks locally, 3 elsewhere)
-holding the block the receipt names. Receipts sign that block, the payload hash and `k`, so anyone can
-recompute the assignment from the receipts and the chain. Each request is judged by its own signed `k`.
+**Starving a miner.** Each request goes to the miners assigned to it: every eligible miner by default
+(`gateway.fanout: 0`), or, on a large subnet, `k` of them. Which `k` is not the gateway's choice. They
+are the `k` miners with the lowest `H(seed, hotkey)`, where the seed is the hash of the customer's
+payload and the gateway's next **beacon** value.
+
+The beacon is a hash chain the gateway commits to before it uses it: it draws a secret root, hashes it
+65,536 times, and puts the last hash (the tip) in every receipt. Each request reveals the next value
+back down the chain, and every revealed value must hash back to the tip. So:
+- **a customer can't predict** the next value, and can't try payloads until one reaches a chosen miner;
+- **the gateway can't pick values**, because the whole sequence was fixed by the tip. Validators count
+  any skipped index (an assignment thrown away) and any chain dropped before it runs out. Skipping 3
+  values, or dropping more than 2 chains, distrusts the gateway.
+
+Receipts sign the payload hash, the beacon value and `k`, so anyone can recompute the assignment from
+the receipts alone, and customers can check their own. Each request is judged by its own signed `k`.
 - **An assigned miner with no receipt** is a coverage gap. Unpaid requests count too, because skipping
   the best miner makes requests fail.
 - **A miner called without being assigned** is steering: work sent to a friend.
@@ -91,8 +100,9 @@ recompute the assignment from the receipts and the chain. Each request is judged
 - **A gateway whose `k` changes more than twice** is distrusted. A smaller `k` drops the lowest-ranked
   miners, so choosing `k` request by request would be another way to trim a miner.
 
-The multi-gateway demo shows starvation caught end to end (with every miner assigned). A live run with
-`k = 1` of 2 miners, over 32 requests, found no gaps and no steering.
+The multi-gateway demo shows starvation caught with every miner assigned. `flux demo --sampling` runs
+four miners with `k = 2`: the customer recomputes all 12 assignments from the receipts, and a second
+gateway that steers work to a friendly miner is caught and dropped. Both run in CI.
 
 **Withholding receipts.** Each miner logs every request it answers, with the gateway's btauth/1
 signature over that request, so a miner can't invent calls to frame the gateway. The validator
@@ -170,12 +180,12 @@ and returns the same weights as the TypeScript validator. It is parity-tested an
 access to the miners and the gateway.
 
 **Still open:**
-- **Grinding the assignment** (only with `k` miners per request). Near a window boundary, a gateway can
-  name a block in either of two windows, so it can choose between two seeds. A paying customer, or a
-  gateway paying itself, can also try payloads until one is assigned to a chosen miner. Because weights
-  are a mean score, extra requests alone don't help that miner. They matter only together with crafted
-  inputs, which still face the checker and the hidden tests. Self-paid transfers count for nothing by
-  default on real networks, and gamma costs burned alpha.
+- **Steering what's left** (only with `k` miners per request). With several requests in flight at once,
+  the gateway decides which one gets which beacon index. A gateway that pays for its own requests knows
+  its future beacon values, so it can craft payloads toward a chosen miner. Because weights are a mean
+  score, extra requests alone don't help that miner. They matter only together with crafted inputs,
+  which still face the checker and the hidden tests. Self-paid transfers count for nothing by default on
+  real networks, and gamma costs burned alpha.
 - **Leaked canaries.** Canaries only help while miners can't tell them from customer requests. A gateway
   that tells a friendly miner which requests are canaries is colluding with it, and canaries can't
   detect that.

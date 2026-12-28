@@ -18,7 +18,7 @@ export interface FluxConfig {
     /** Send a canary (a known-answer request from the checker, never billed) every this many seconds; 0 = off.
      *  Consensus checkers weigh each miner's vote by its canary record (core/reliability.ts). */
     canaryEverySec: number
-    /** Miners per request (0 = all). Which ones is decided by the chain and the payload (core/assignment.ts), not by the gateway. */
+    /** Miners per request (0 = all). Which ones is decided by the payload and the gateway's beacon (core/assignment.ts), not by the gateway. */
     fanout: number
     /** Share of requests whose raw bodies are kept for audit (decided by a later block's hash); the rest are deleted within seconds. */
     auditRate: number

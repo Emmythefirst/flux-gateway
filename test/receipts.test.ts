@@ -14,7 +14,7 @@ function body(): ReceiptBody {
     v: 1, request_id: 'req_1', chain: CHAIN, netuid: 2, gateway_hotkey: gw.address, miner_hotkey: miner.address, miner_uid: 2,
     request_sha256: sha256Hex('{"text":"x"}'), response_sha256: sha256Hex(resp),
     miner_signature: u8aToHex(miner.sign(minerResponseMessage('req_1', sha256Hex(resp), gw.address))),
-    status: 'ok', pass: true, score: 1, reason: 'all checks passed', latency_ms: 12, block: 100, content_sha256: 'cc'.repeat(32), fanout: 0, canary_seed: null, chosen: true, paid: true, payment: 'gamma', ts: '2026-12-26T00:00:00.000Z',
+    status: 'ok', pass: true, score: 1, reason: 'all checks passed', latency_ms: 12, block: 100, content_sha256: 'cc'.repeat(32), beacon_tip: 'aa'.repeat(32), beacon_index: 1, beacon_value: 'bb'.repeat(32), fanout: 0, canary_seed: null, chosen: true, paid: true, payment: 'gamma', ts: '2026-12-26T00:00:00.000Z',
   }
 }
 

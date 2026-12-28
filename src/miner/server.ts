@@ -20,14 +20,16 @@ import type { MinerLogEntry } from '../core/minerlog.ts'
 import { parseInvoice, type Invoice } from '../examples/invoice/invoice.ts'
 
 const mode = process.argv[2] as 'good' | 'bad'
-if (mode !== 'good' && mode !== 'bad') throw new Error('usage: miner/server.ts good|bad')
+if (mode !== 'good' && mode !== 'bad') throw new Error('usage: miner/server.ts good|bad [hotkey-uri port]')
+// optional: run another miner of the same kind (local demos with more miners)
+const [keyArg, portArg] = process.argv.slice(3)
 
 const cfg = loadConfig()
 if (cfg.netuid == null) throw new Error('no netuid in config; run `flux start`')
 const netuid = cfg.netuid
 await cryptoReady()
-const me = keyFromUri(mode === 'good' ? cfg.keys.minerGoodHot : cfg.keys.minerBadHot)
-const port = mode === 'good' ? cfg.miners.goodPort : cfg.miners.badPort
+const me = keyFromUri(keyArg ?? (mode === 'good' ? cfg.keys.minerGoodHot : cfg.keys.minerBadHot))
+const port = portArg ? Number(portArg) : mode === 'good' ? cfg.miners.goodPort : cfg.miners.badPort
 const api = await connect(cfg.ws)
 
 let trusted = new Set<string>()

@@ -1,15 +1,12 @@
 // Verifiable miner sampling. On a large subnet a gateway can't send every request to every miner, so it
 // sends each request to k miners. Which k is not the gateway's choice: they are the k eligible miners
 // with the lowest H(seed, hotkey), where
-//     seed = H(content_sha256, hash of the first block of the window holding receipt.block)
+//     seed = H(content_sha256, beacon value revealed for this request)
 // content_sha256 is the hash of the customer's own payload (the gateway can't change it without failing
-// a sampled audit), and the window block hash comes from the chain. Anyone holding the receipts can
-// recompute the assignment, so leaving a miner out, or sending its work to a friend, shows in the
-// gateway's own signed receipts. With k >= the number of miners this is "every request to every miner".
-//
-// Why a window: the gateway signs `block` and may name any block within the clock tolerance
-// (core/audit-sample.ts). Each window is longer than that tolerance, so the gateway can pick between at
-// most two seeds, not one per recent block, which leaves it almost no room to steer the assignment.
+// a sampled audit). The beacon value comes from a hash chain the gateway committed to in advance
+// (core/beacon.ts): the customer can't predict it, and the gateway can't pick it. Anyone holding the
+// receipts can recompute the assignment, so leaving a miner out, or sending its work to a friend, shows
+// in the gateway's own signed receipts. With k >= the number of miners this is "every request to every miner".
 import { createHash } from 'node:crypto'
 import { canonicalJson } from './crypto.ts'
 import type { Receipt } from './receipts.ts'
@@ -19,10 +16,7 @@ const h = (s: string) => createHash('sha256').update(s).digest('hex')
 /** The hash customers can compute themselves: sha256 of the canonical JSON of what they sent. */
 export const contentSha256 = (request: unknown) => h(canonicalJson(request))
 
-/** The block whose hash seeds the assignment for a receipt naming `block`. */
-export const seedBlockOf = (block: number, windowBlocks: number) => block - (block % windowBlocks)
-
-export const assignmentSeed = (contentSha: string, seedBlockHash: string) => h(`flux-assign/1:${contentSha}:${seedBlockHash}`)
+export const assignmentSeed = (contentSha: string, beaconValue: string) => h(`flux-assign/2:${contentSha}:${beaconValue}`)
 
 /** The k miners a request must go to, from a pool of eligible hotkeys. k <= 0 means all of them. */
 export function assignMiners(seed: string, pool: Iterable<string>, k: number): string[] {
@@ -30,7 +24,7 @@ export function assignMiners(seed: string, pool: Iterable<string>, k: number): s
   return k > 0 ? ranked.slice(0, k) : ranked
 }
 
-type ReceiptRef = Pick<Receipt, 'request_id' | 'miner_hotkey' | 'ts'> & Partial<Pick<Receipt, 'content_sha256' | 'block' | 'fanout'>>
+type ReceiptRef = Pick<Receipt, 'request_id' | 'miner_hotkey' | 'ts'> & Partial<Pick<Receipt, 'content_sha256' | 'beacon_value' | 'fanout'>>
 
 export interface AssignmentGaps {
   /** miner -> requests it was assigned but not sent (starvation). */
@@ -43,7 +37,7 @@ export interface AssignmentGaps {
  * Compare each request's called miners (its receipts) with its assignment. The pool for a request is the
  * miners this verifier saw eligible at that time, plus the ones the gateway called (it may know a miner a
  * moment earlier). k is the request's own signed `fanout` (missing = 0 = all). `seedOf` gives a request's
- * seed, or undefined if its block hash isn't known yet (that request is skipped this time).
+ * seed, or undefined if it can't be trusted (that request is skipped).
  */
 export function findAssignmentGaps(receipts: Iterable<ReceiptRef>, eligible: Map<string, number>, graceMs: number, seedOf: (r: ReceiptRef) => string | undefined): AssignmentGaps {
   const byRequest = new Map<string, { first: ReceiptRef; ts: number; called: Set<string> }>()

@@ -90,3 +90,26 @@ jobs:
           name: demo-logs-multi
           path: .flux/demo/logs/
           if-no-files-found: warn
+
+  demo-sampling:
+    name: "demo (four miners, two per request; a steering gateway is caught)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Pull the local chain image
+        run: docker pull ghcr.io/raofoundation/subtensor-localnet:devnet
+      - name: flux demo --sampling
+        run: npm run flux -- demo --sampling
+      - name: Keep the service logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: demo-logs-sampling
+          path: .flux/demo/logs/
+          if-no-files-found: warn
