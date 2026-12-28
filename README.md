@@ -31,7 +31,7 @@ npm run flux -- demo --commit-reveal  # with commit-reveal on, as CI runs it (ne
 npm run flux -- demo --hosted         # Flux as a validator's service on a subnet another team owns
 npm run flux -- demo --multi          # five gateways: starving a miner, faking failures, deleting audit data, lying about scores; all caught
 npm run flux -- demo --sampling       # four miners, two per request, picked by the payload and a beacon; a steering gateway is caught
-npm test                              # 107 unit tests, including parity with the official Python SDK
+npm test                              # 112 unit tests, including parity with the official Python SDK
 ```
 
 Ports used: 9944/9945 (chain), 8080 (gateway and dashboard), 8091/8092 (miners), and for `--multi`

@@ -29,6 +29,7 @@ import { auditTiming, isSampled, checkReceiptBlock } from '../core/audit-sample.
 import { invoiceChecker } from '../examples/invoice/checker.ts'
 import { reliabilityAt, requestBody } from '../core/reliability.ts'
 import { recheck } from '../core/recheck.ts'
+import { judgeMystery } from '../core/mystery.ts'
 import { generateInvoice } from '../examples/invoice/invoice.ts'
 
 const cfg = loadConfig()
@@ -73,6 +74,7 @@ class Gateway {
   disagreements = 0                      // failed audits: wrong verdicts, missing bodies, backdated blocks
   auditFailures: { request_id: string; why: string }[] = []
   canaries: Receipt[] = []               // its canary receipts: each miner's vote weight comes from these
+  mystery = { sent: 0, answered: 0, truthSum: 0, lastAt: 0 } // our own known-answer purchases from it
   rejected = 0
   withholding = new WithholdingTracker()
   coverage = new CoverageTracker()
@@ -294,7 +296,7 @@ async function checkGateway(g: Gateway, miners: Neuron[], uidOf: Map<string, num
     ...status, trusted: problems.length === 0, reason: problems.join('; ') || 'all checks passed',
     gatewayDisagreements: g.disagreements, auditFailures: g.auditFailures, auditRate: g.auditRate, crossCheckMismatches: mismatches, rejectedReceipts: g.rejected,
     verifiedReceipts: g.window.length, receiptIds: [...new Set(g.window.map(r => r.request_id))],
-    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, steered, fanout: g.all.at(-1)?.fanout ?? null, fanoutChanges: kChanges, minerChecked: g.minerCheckedCount, beaconGaps, beaconDropped, canaries: new Set(g.canaries.map(c => c.request_id)).size,
+    withholding: gaps, withholdingVerdict: withholding, coverage: coverage, steered, fanout: g.all.at(-1)?.fanout ?? null, fanoutChanges: kChanges, minerChecked: g.minerCheckedCount, mystery: { ...g.mystery, meanTruth: g.mystery.answered ? Math.round((g.mystery.truthSum / g.mystery.answered) * 1000) / 1000 : null }, beaconGaps, beaconDropped, canaries: new Set(g.canaries.map(c => c.request_id)).size,
     reliability: Object.fromEntries(miners.map(m => [uidOf.get(m.hotkey), Math.round(reliabilityAt(g.canaries, m.hotkey, Date.now()) * 1000) / 1000])), phantom, failureReceiptsCounted: judged.counted, failureReceiptsExcluded: judged.excluded.size,
   }
 }
@@ -317,6 +319,26 @@ async function tick() {
   }
   logReadable.clear()
   for (const m of miners) if (await pullMinerLog(m)) logReadable.add(m.hotkey)
+
+  // mystery shopping: known-answer requests bought from each gateway like any customer (core/mystery.ts)
+  for (const g of gateways) {
+    const key = cfg.validator.mystery?.keys?.[g.url]
+    if (!key || !g.hotkey || !invoiceChecker.canary || Date.now() - g.mystery.lastAt < cfg.validator.mystery!.everySec * 1000) continue
+    g.mystery.lastAt = Date.now()
+    const canary = invoiceChecker.canary(Math.floor(Math.random() * 2 ** 31))
+    const res = await fetch(`${g.url}/v1/extract`, { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(canary.request), signal: AbortSignal.timeout(3 * cfg.gateway.minerTimeoutMs) })
+      .then(async r => ({ status: r.status, body: await r.json() })).catch(() => null)
+    if (!res || res.status === 402 || res.status === 401) { log(`[${g.url}] mystery request not bought (${res ? `HTTP ${res.status}` : 'unreachable'})`); continue }
+    g.mystery.sent++
+    const m = await judgeMystery(invoiceChecker, canary, res, g.hotkey, thisChain)
+    if (m.miner !== undefined && m.truth !== undefined) {
+      g.mystery.answered++; g.mystery.truthSum += m.truth
+      const t = hidden.get(m.miner) ?? { sum: 0, n: 0 }
+      hidden.set(m.miner, { sum: t.sum + m.truth, n: t.n + 1 })
+    }
+    log(`[${g.url}] mystery request: ${m.miner ? `answered by uid ${uidOf.get(m.miner)}, ${Math.round((m.truth ?? 0) * 100)}% right` : 'no passing answer'}${m.problem ? `; ${m.problem}` : ''}`)
+    if (m.problem) failAudit(g, res.body?.request_id ?? 'mystery', `on our own known-answer request it ${m.problem}`)
+  }
 
   const epoch = Math.floor((await bestBlock(api)) / (Number((await st(api).tempo(netuid)).toString()) + 1))
   const results: any[] = []

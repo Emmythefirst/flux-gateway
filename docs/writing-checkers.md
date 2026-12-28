@@ -31,6 +31,10 @@ receipt. A canary passes at a score of 0.5 or more. Both examples have one: the 
 generates an invoice and knows its true extraction, and the consensus checker asks for a seeded
 sentence to be restated.
 
+Canaries are only as good as they are hard to spot. Miners must not be able to tell them from customer
+requests, so draw them from the same kind of input customers send. Validators use the same generator
+for mystery shopping: they buy known-answer requests through the gateway as an ordinary customer.
+
 ## Four patterns, from strongest to weakest
 
 | Pattern | Works for | Example in this repo |

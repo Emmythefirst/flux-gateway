@@ -34,6 +34,9 @@ export interface FluxConfig {
     paymentWeights?: { gamma: number; transfer: number }
     /** Gateways whose receipts this validator scores from (each trusted separately). Default: the local gateway. */
     gateways?: string[]
+    /** Mystery shopping (core/mystery.ts): buy a known-answer request from each listed gateway every `everySec`,
+     *  as an ordinary customer. `keys` maps a gateway URL to an API key bought there like any customer's. */
+    mystery?: { everySec: number; keys: Record<string, string> }
   }
   /** LOCAL ONLY: the simulated TAO/USD price the dev oracle feeds, in US dollars. */
   localTaoUsd: number

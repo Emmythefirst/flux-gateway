@@ -81,6 +81,12 @@ export async function demoMulti(): Promise<boolean> {
     const v4uid = await serviceValidator(4, D, homeD, 8083)
     const v5uid = await serviceValidator(5, E, homeE, 8084)
 
+    // the validator also shops at gateway A like any customer, with known-answer requests (mystery shopping)
+    const shopper = keyFromUri('//FluxMysteryShopper')
+    await send(api, api.tx.balances.transferKeepAlive(shopper.address, 5n * TAO), alice, 'fund shopper')
+    cfg.validator.mystery = { everySec: 8, keys: { [A]: createApiKey(openDb(dbPath()), shopper.address).key } }
+    saveConfig(cfg)
+
     stack = await startServices('files')
     for (const [home, fault, name] of [[homeB, `skip:${good}`, 'gateway-b'], [homeC, `fake-timeout:${good}`, 'gateway-c'], [homeD, 'drop-bodies', 'gateway-d'], [homeE, `misscore:${good}`, 'gateway-e']]) {
       const out = createWriteStream(join(homeA, 'logs', `${name}.log`))
@@ -119,6 +125,7 @@ export async function demoMulti(): Promise<boolean> {
     const keyE = createApiKey(openDb(join(homeE, 'flux.db')), customer.address).key
     await send(api, api.tx.utility.batchAll([infoA, infoB, infoC, infoD, infoE].map(i => api!.tx.balances.transferKeepAlive(i.billing_address, TAO))), customer, 'deposits')
     const bal = async (url: string, key: string) => Number(((await fetch(`${url}/v1/balance`, { headers: { authorization: `Bearer ${key}` } }).then(r => r.json())) as any).remaining_tao)
+    await send(api, api.tx.balances.transferKeepAlive(infoA.billing_address, 2n * TAO), shopper, 'shopper deposit')
     await until(async () => ((await bal(A, keyA)) >= 1 && (await bal(B, keyB)) >= 1 && (await bal(C, keyC)) >= 1 && (await bal(D, keyD)) >= 1 && (await bal(E, keyE)) >= 1 ? true : undefined), 90_000)
     // the starvation check only expects miners seen serving for longer than its grace period
     await until(async () => (status() ? true : undefined), 60_000)
@@ -155,6 +162,8 @@ export async function demoMulti(): Promise<boolean> {
     check(!!caughtE, `gateway E distrusted: ${caughtE?.reason ?? gwStatus(E)?.reason ?? 'no verdict'} (UID ${goodUid} kept a copy of each request and its answer; the checker passes them)`)
     const a = gwStatus(A)
     check(!!a && a.trusted === true, `gateway A still trusted: ${a?.reason ?? 'no verdict'}`)
+    const shopped = await until(async () => { const x = gwStatus(A); return x?.mystery?.answered >= 2 ? x.mystery : undefined }, 90_000)
+    check(!!shopped && shopped.meanTruth === 1 && (gwStatus(A)?.trusted ?? false), `the validator bought ${shopped?.sent ?? 0} known-answer requests from A as an ordinary customer (A and the miners can't tell them from real traffic): ${shopped?.answered ?? 0} answered, ${Math.round((shopped?.meanTruth ?? 0) * 100)}% right, verdicts match the checker`)
 
     // ---- 4 ----
     step(4, 'Rewards keep flowing from the honest gateway')

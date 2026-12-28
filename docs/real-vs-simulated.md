@@ -168,6 +168,18 @@ weights the gateway used and re-check consensus verdicts. Validators regenerate 
 seed and re-judge the sampled ones, so canary results can't be invented. In a live run, 23 canaries put
 the good miner at 0.955 and the bad one at 0.045.
 
+**Leaking canaries, and mystery shopping.** A gateway that tells a friendly miner which requests are
+canaries makes that miner look reliable. So validators also shop: they buy requests whose answer they
+know (the checker's `canary(seed)`) from each gateway, as an ordinary customer with an ordinary API key
+(`validator.mystery`). Neither the gateway nor the miners can tell those requests from real traffic.
+- **How right the returned answer is** goes into the same record as the validator's hidden tests,
+  which every gateway's receipts must agree with.
+- **The gateway's verdict on the answer** must be the checker's verdict, and its receipts must
+  verify. Anything else is a failed audit.
+
+In the multi-gateway demo, the validator buys from gateway A every 8 seconds: 5 bought, all answered by
+the good miner, 100% right.
+
 **Gamma buys influence: a deliberate trade-off.** Gamma-paid requests always count, so someone
 willing to burn alpha can send traffic that counts toward weights. That is the intended design, not an
 oversight:
@@ -199,9 +211,10 @@ access to the miners and the gateway.
   score, extra requests alone don't help that miner. They matter only together with crafted inputs,
   which still face the checker and the hidden tests. Self-paid transfers count for nothing by default on
   real networks, and gamma costs burned alpha.
-- **Leaked canaries.** Canaries only help while miners can't tell them from customer requests. A gateway
-  that tells a friendly miner which requests are canaries is colluding with it, and canaries can't
-  detect that.
+- **Recognisable tests.** Canaries and mystery requests only work if they look like real traffic, so
+  a checker's `canary(seed)` must draw from the same kind of requests customers send. A mystery shopper
+  must also be a customer the gateway can't single out: on a real network, the account that pays should
+  not be traceable to the validator on chain.
 - **Rare lies in a miner's favour.** Lies against a miner are caught on every request from the miner's
   copies. Lies that favour a colluding miner (it keeps quiet) are caught only by the sampled audit, with
   probability `auditRate` each, so after about `1 / auditRate` such lies on average, or by the hidden
