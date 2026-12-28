@@ -120,7 +120,12 @@ export async function demoSampling(): Promise<boolean> {
     await sleep(22_000) // miners must be seen serving for the validator's grace period before they're expected
     const post = async (url: string, key: string) => {
       const request = generateInvoice(Math.floor(Math.random() * 1e9)).request
-      const r = await fetch(`${url}/v1/extract`, { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(request) })
+      // the gateway rate-limits each key (10 at once, then 1 per second): wait and retry like a client would
+      let r = await fetch(`${url}/v1/extract`, { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(request) })
+      for (let i = 0; r.status === 429 && i < 10; i++) {
+        await sleep(1100)
+        r = await fetch(`${url}/v1/extract`, { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(request) })
+      }
       return { request, status: r.status, receipts: (((await r.json()) as any).receipts ?? []) as Receipt[] }
     }
 
