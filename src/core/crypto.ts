@@ -16,6 +16,7 @@ export const cryptoReady = (): Promise<boolean> => cryptoWaitReady()
 
 /** sr25519 keypair from a secret URI (e.g. a mnemonic, or a //Dev path on a local chain). */
 export function keyFromUri(uri: string): KeyringPair {
+  if (uri.startsWith('unused:')) throw new Error(`the ${uri.slice(7)} key is not used in this setup, but something asked for it`)
   return new Keyring({ type: 'sr25519', ss58Format: 42 }).addFromUri(uri)
 }
 

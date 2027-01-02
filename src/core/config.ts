@@ -98,8 +98,13 @@ export function loadConfig(): FluxConfig {
     const env = process.env[`FLUX_KEY_${role.replace(/[A-Z]/g, c => '_' + c).toUpperCase()}`]
     if (env) cfg.keys[role] = env
   }
-  if (cfg.network !== 'local' && Object.values(cfg.keys).some(k => k.startsWith('//Flux'))) {
-    throw new Error('dev keys (//Flux…) are for the local chain only; set FLUX_KEY_* env vars for testnet')
+  if (cfg.network !== 'local') {
+    // off the local chain, only the roles this setup uses need real keys; the rest get a placeholder that
+    // fails loudly if anything tries to use it (never a dev key, never an empty seed)
+    const unused = new Set<string>(['oracle', ...(cfg.service.role === 'validator' ? ['ownerCold', 'ownerHot'] : [])])
+    for (const role of unused) if ((cfg.keys as Record<string, string>)[role].startsWith('//Flux')) (cfg.keys as Record<string, string>)[role] = `unused:${role}`
+    const dev = Object.entries(cfg.keys).filter(([, k]) => k.startsWith('//Flux')).map(([r]) => `FLUX_KEY_${r.replace(/[A-Z]/g, c => '_' + c).toUpperCase()}`)
+    if (dev.length) throw new Error(`dev keys (//Flux…) are for the local chain only; set ${dev.join(', ')}`)
   }
   return cfg
 }

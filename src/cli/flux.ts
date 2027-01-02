@@ -42,6 +42,12 @@ async function init() {
     cfg.netuid = flag('netuid') ? Number(flag('netuid')) : null
     cfg.service = { role: 'validator' }
     if (flag('public-url')) cfg.gateway.publicUrl = flag('public-url')!.replace(/\/$/, '')
+    cfg.validator.intervalSec = 30 // public RPC endpoints rate-limit; 12 s blocks don't need a faster loop
+    if (args.includes('--count-transfers')) {
+      // a test run on a subnet without gamma: count test-TAO transfers (paid to our own billing key), labelled
+      cfg.validator.paymentWeights = { gamma: 1, transfer: 1 }
+      say(c.red('NOTE: --count-transfers: paid requests by test-TAO transfer count for weights. On a real network Flux counts them as 0 (self-paid traffic costs only fees); this is for a test run on a subnet without gamma.'))
+    }
   }
   saveConfig(cfg)
   openDb(dbPath()).close()
@@ -88,7 +94,6 @@ async function start() {
  *  --junk sends text that isn't an invoice (no miner can answer; not charged). LOCAL CHAIN ONLY. */
 async function request() {
   const cfg = loadConfig()
-  if (cfg.network !== 'local') throw new Error('`flux request` uses the local dev customer; on testnet call the service with btcli')
   const gw = `http://127.0.0.1:${cfg.gateway.port}`
   const info: any = await fetch(`${gw}/v1/info`).then(r => r.json()).catch(() => { throw new Error('gateway not reachable; run `npm run flux -- start` first') })
   await cryptoReady()
@@ -103,8 +108,8 @@ async function request() {
     const api = await connect(cfg.ws)
     await send(api, api.tx.balances.transferKeepAlive(info.billing_address, 1n * TAO), keyFromUri(cfg.keys.customer), 'deposit')
     await api.disconnect()
-    say(c.dim('deposited 1 test TAO on chain; waiting for finality…'))
-    for (let i = 0; i < 120 && (await balance()) < 1; i++) await new Promise(r => setTimeout(r, 500))
+    say(c.dim(`deposited 1 test TAO on chain to ${info.billing_address}; waiting for finality…`))
+    for (let i = 0; i < (cfg.network === 'local' ? 120 : 240) && (await balance()) < 1; i++) await new Promise(r => setTimeout(r, cfg.network === 'local' ? 500 : 1000)) // testnet finality: ~12-36 s
   }
   const text = args.includes('--junk') ? 'Hello, could you check my order status?' : generateInvoice(Math.floor(Math.random() * 1e9)).request.text
   // prepaid tokens (bearer secrets: kept in FLUX_HOME, readable only by you)
@@ -149,5 +154,5 @@ async function key(addr: string) {
 }
 
 const cmds: Record<string, () => Promise<unknown>> = { init, setup, start, request, demo: () => (args.includes('--multi') ? demoMulti() : args.includes('--sampling') ? demoSampling() : args.includes('--consensus') ? demoConsensus() : demo(args.includes('--gamma') ? 'gamma' : 'tao', { commitReveal: args.includes('--commit-reveal'), hosted: args.includes('--hosted') })), key: () => key(args[0]) }
-if (!cmds[cmd]) { say('usage: flux init [--network test --netuid N --public-url URL] | setup [--stake TAO] | start | request [--junk] [--api-key] | demo [--gamma] [--commit-reveal] [--hosted] [--multi] [--sampling] [--consensus] | key <customer-ss58>'); process.exit(1) }
+if (!cmds[cmd]) { say('usage: flux init [--network test --netuid N --public-url URL [--count-transfers]] | setup [--stake TAO] | start | request [--junk] [--api-key] | demo [--gamma] [--commit-reveal] [--hosted] [--multi] [--sampling] [--consensus] | key <customer-ss58>'); process.exit(1) }
 cmds[cmd]().then(r => { if (cmd !== 'start') process.exit(cmd === 'demo' && r === false ? 1 : 0) }, e => { console.error(c.red(`error: ${e.message}`)); process.exit(1) })
