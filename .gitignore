@@ -20,3 +20,4 @@ __pycache__/
 phase0/bde_run*.log
 .flux/
 dashboard/dist/
+!.env.testnet.example
